@@ -1,9 +1,87 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const core = require('../scripts/website-cleanup.user.js').manga18fx;
+
+test('Manga18fx guards block static ads without layout and batch floating layers before removal', () => {
+  const events = [];
+  const frames = [];
+  const delays = [];
+  let observe;
+  class Element {
+    nodeType = 1;
+    constructor(tagName, attrs = {}) {
+      this.tagName = tagName;
+      Object.assign(this, attrs);
+    }
+    getAttribute(name) { return this[name] || null; }
+    appendChild(node) { node.parentNode = this; return node; }
+    insertBefore(node) { node.parentNode = this; return node; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() {
+      events.push('rect');
+      return { width: 800, height: 600 };
+    }
+    remove() { events.push('remove'); this.parentNode = null; }
+  }
+  const body = new Element('BODY');
+  const page = {
+    Element,
+    location: new URL('https://manga18fx.com/'),
+    innerWidth: 800,
+    innerHeight: 600,
+    document: {
+      body, documentElement: new Element('HTML'),
+      getElementById: () => ({}),
+      querySelectorAll() { events.push('document'); return []; },
+    },
+    getComputedStyle() { events.push('style'); return { position: 'fixed', zIndex: '9999' }; },
+    MutationObserver: class {
+      constructor(callback) { observe = callback; }
+      observe() {}
+    },
+    requestAnimationFrame: (callback) => frames.push(callback),
+    setTimeout: (_, delay) => delays.push(delay),
+  };
+  const source = readFileSync(new URL('../src/userscripts/website-cleanup.manga18fx.module.js', import.meta.url), 'utf8');
+  vm.runInNewContext(source, { unsafeWindow: page, URL });
+  assert.deepEqual(delays, [0, 250, 1500, 4000]);
+  assert.deepEqual(events.splice(0), ['document']);
+  const layer = {
+    tagName: 'DIV', position: 'fixed', zIndex: 9999,
+    width: 800, height: 600, viewportWidth: 800, viewportHeight: 600,
+  };
+  assert.equal(core.classifyStaticPlacement(layer).action, 'allow');
+
+  for (const method of ['appendChild', 'insertBefore']) {
+    for (const ad of [
+      new Element('DIV', { className: 'kadx' }),
+      new Element('INS', { 'data-zoneid': '123' }),
+      new Element('SCRIPT', { src: 'https://a.magsrv.com/ad-provider.js' }),
+      new Element('SCRIPT', { textContent: '(AdProvider = window.AdProvider || []).push({});' }),
+    ]) {
+      assert.equal(body[method](ad, null), ad);
+      assert.equal(ad.parentNode, undefined);
+    }
+  }
+  const modal = body.appendChild(new Element('DIV', { id: 'adult_modal' }));
+  assert.equal(modal.parentNode, body);
+  const first = body.insertBefore(new Element('DIV'), modal);
+  const second = body.appendChild(new Element('DIV'));
+  observe([{ addedNodes: [first, modal] }]);
+  observe([{ addedNodes: [first, second] }]);
+  assert.deepEqual(events, []);
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.deepEqual(events, ['rect', 'style', 'rect', 'style', 'remove', 'remove']);
+  assert.equal(modal.parentNode, body);
+  assert.equal(first.parentNode, null);
+  assert.equal(second.parentNode, null);
+});
 
 test('blocks Manga18fx ad and tracking script hosts while allowing site assets', () => {
   assert.equal(core.isBlockedAdUrl('https://a.magsrv.com/ad-provider.js'), true);

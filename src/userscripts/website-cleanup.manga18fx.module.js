@@ -11,7 +11,7 @@
       'mrktmtrcs.net',
       'similesgleby.com',
     ],
-    earlyCleanDelaysMs: [0, 50, 250, 1000, 2500, 6000],
+    earlyCleanDelaysMs: [0, 250, 1500, 4000],
     floatingMinHeight: 80,
     floatingMinWidth: 240,
     highZIndex: 1000,
@@ -22,6 +22,7 @@
     appendGuardInstalled: false,
     cleanScheduled: false,
     observer: null,
+    pendingNodes: new Set(),
     windowOpenGuardInstalled: false,
   };
 
@@ -37,14 +38,8 @@
     '[class*="exo" i]',
     'iframe',
     'script',
-  ].join(',');
-
-  const FLOATING_SCAN_SELECTOR = [
     'body > div',
-    'body > iframe',
     'body > ins',
-    'body [id*="exo" i]',
-    'body [class*="exo" i]',
   ].join(',');
 
   function normalizeHost(hostname) {
@@ -217,7 +212,11 @@
     return width >= CONFIG.floatingMinWidth && height >= CONFIG.floatingMinHeight && isFloatingAdIdentity(placement);
   }
 
-  function classifyPlacement(placement, baseUrl) {
+  function classifyStaticPlacement(placement, baseUrl) {
+    return classifyPlacement(placement, baseUrl, false);
+  }
+
+  function classifyPlacement(placement, baseUrl, checkGeometry = true) {
     if (!placement || typeof placement !== 'object') return { action: 'allow', reason: 'empty' };
     if (isAgeGate(placement)) return { action: 'allow', reason: 'age-gate' };
     if (isAdblockPrompt(placement)) return { action: 'remove', reason: 'adblock-modal' };
@@ -231,7 +230,7 @@
     }
     if (isInlineAdProviderScript(placement)) return { action: 'remove', reason: 'ad-provider-inline' };
     if (isAllowedFloatingUi(placement)) return { action: 'allow', reason: 'allowed-floating-ui' };
-    if (isFloatingAd(placement)) {
+    if (checkGeometry && isFloatingAd(placement)) {
       return { action: 'remove', reason: coversViewport(placement) ? 'click-shield' : 'floating-ad' };
     }
     if (isExoAdElement(placement)) return { action: 'remove', reason: 'exo-ad' };
@@ -263,6 +262,7 @@
 
   const core = {
     classifyPlacement,
+    classifyStaticPlacement,
     getStyleText,
     isBlockedAdHost,
     isBlockedAdUrl,
@@ -285,28 +285,33 @@
     return pageWindow.location && pageWindow.location.href ? pageWindow.location.href : 'https://manga18fx.com/';
   }
 
-  function getElementPlacement(element) {
-    const rect = typeof element.getBoundingClientRect === 'function' ? element.getBoundingClientRect() : {};
-    const style =
-      typeof pageWindow.getComputedStyle === 'function'
-        ? pageWindow.getComputedStyle(element)
-        : { position: '', zIndex: '' };
-
+  function getStaticElementPlacement(element) {
     return {
       ariaLabel: element.getAttribute('aria-label') || '',
       className: String(element.className || ''),
       dataHref: element.getAttribute('data-href') || '',
       dataSrc: element.getAttribute('data-src') || '',
       dataZoneid: element.getAttribute('data-zoneid') || '',
-      height: rect.height || element.offsetHeight || 0,
       href: element.getAttribute('href') || '',
       id: element.id || '',
       name: element.getAttribute('name') || '',
-      position: style.position,
-      src: element.currentSrc || element.getAttribute('src') || '',
+      src: element.getAttribute('src') || '',
       tagName: element.tagName,
-      text: (element.textContent || '').slice(0, 2000),
+      text: element.tagName === 'SCRIPT' ? (element.textContent || '').slice(0, 2000) : '',
       title: element.getAttribute('title') || '',
+    };
+  }
+
+  function getElementPlacement(element) {
+    const placement = getStaticElementPlacement(element);
+    const rect = typeof element.getBoundingClientRect === 'function' ? element.getBoundingClientRect() : {};
+    const style = pageWindow.getComputedStyle ? pageWindow.getComputedStyle(element) : {};
+    return {
+      ...placement,
+      height: rect.height || element.offsetHeight || 0,
+      position: style.position,
+      src: element.currentSrc || placement.src,
+      text: placement.text || (element.textContent || '').slice(0, 2000),
       viewportHeight: pageWindow.innerHeight || 0,
       viewportWidth: pageWindow.innerWidth || 0,
       width: rect.width || element.offsetWidth || 0,
@@ -321,19 +326,21 @@
     return true;
   }
 
-  function cleanElement(element) {
-    if (!element || element.nodeType !== 1) return false;
-    const decision = classifyPlacement(getElementPlacement(element), getLocationHref());
-    if (decision.action !== 'remove') return false;
-    return removeElement(element);
-  }
-
-  function queryAll(root, selector) {
-    if (!root) return [];
-    const nodes = [];
-    if (root.nodeType === 1 && root.matches && root.matches(selector)) nodes.push(root);
-    if (root.querySelectorAll) nodes.push(...root.querySelectorAll(selector));
-    return nodes;
+  function cleanNodes(roots) {
+    const candidates = new Set();
+    for (const root of roots) {
+      if (root.isConnected === false) continue;
+      if (root.nodeType === 1 && root !== document.body && root !== document.head) candidates.add(root);
+      for (const element of root.querySelectorAll(CLEAN_SELECTOR)) candidates.add(element);
+    }
+    const removals = [];
+    for (const element of candidates) {
+      if (isAgeGate(element)) continue;
+      if (classifyPlacement(getElementPlacement(element), getLocationHref()).action === 'remove') {
+        removals.push(element);
+      }
+    }
+    for (const element of removals) removeElement(element);
   }
 
   function setAdblockQuietCookie() {
@@ -347,29 +354,24 @@
   function cleanAds(root) {
     if (!document.documentElement) return;
     setAdblockQuietCookie();
-
-    for (const element of queryAll(root || document, CLEAN_SELECTOR)) {
-      cleanElement(element);
-    }
-
-    const scanRoot = document.body || document.documentElement;
-    for (const element of queryAll(scanRoot, FLOATING_SCAN_SELECTOR)) {
-      cleanElement(element);
-    }
+    cleanNodes([root]);
   }
 
   function scheduleClean() {
-    if (state.cleanScheduled) return;
+    if (state.cleanScheduled || !state.pendingNodes.size) return;
     state.cleanScheduled = true;
-    pageWindow.setTimeout(() => {
+    const run = () => {
       state.cleanScheduled = false;
-      cleanAds(document);
-    }, 0);
+      const nodes = state.pendingNodes;
+      state.pendingNodes = new Set();
+      cleanNodes(nodes);
+    };
+    pageWindow.requestAnimationFrame ? pageWindow.requestAnimationFrame(run) : pageWindow.setTimeout(run, 16);
   }
 
   function shouldBlockInsertedNode(node) {
     if (!node || node.nodeType !== 1) return false;
-    const decision = classifyPlacement(getElementPlacement(node), getLocationHref());
+    const decision = classifyStaticPlacement(getStaticElementPlacement(node), getLocationHref());
     return decision.action === 'remove';
   }
 
@@ -382,20 +384,14 @@
 
     if (typeof nativeAppendChild === 'function') {
       proto.appendChild = function guardedAppendChild(node) {
-        if (shouldBlockInsertedNode(node)) {
-          scheduleClean();
-          return node;
-        }
+        if (shouldBlockInsertedNode(node)) return node;
         return nativeAppendChild.call(this, node);
       };
     }
 
     if (typeof nativeInsertBefore === 'function') {
       proto.insertBefore = function guardedInsertBefore(node, child) {
-        if (shouldBlockInsertedNode(node)) {
-          scheduleClean();
-          return node;
-        }
+        if (shouldBlockInsertedNode(node)) return node;
         return nativeInsertBefore.call(this, node, child);
       };
     }
@@ -408,10 +404,7 @@
     const nativeOpen = pageWindow.open;
 
     pageWindow.open = function guardedWindowOpen(url, target, features) {
-      if (isBlockedAdUrl(url, getLocationHref())) {
-        scheduleClean();
-        return null;
-      }
+      if (isBlockedAdUrl(url, getLocationHref())) return null;
       return nativeOpen.call(this, url, target, features);
     };
 
@@ -434,10 +427,7 @@
     state.observer = new NativeMutationObserver((mutations) => {
       for (const mutation of mutations) {
         for (const node of mutation.addedNodes) {
-          cleanElement(node);
-          if (node && node.nodeType === 1) {
-            for (const element of queryAll(node, CLEAN_SELECTOR)) cleanElement(element);
-          }
+          if (node && node.nodeType === 1) state.pendingNodes.add(node);
         }
       }
       scheduleClean();
@@ -445,10 +435,7 @@
     state.observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  function initDomCleaning() {
-    installStyles();
-    installObserver();
-    cleanAds(document);
+  function scheduleStartupRecovery() {
     for (const delay of CONFIG.earlyCleanDelaysMs) {
       pageWindow.setTimeout(() => cleanAds(document), delay);
     }
@@ -461,8 +448,8 @@
   cleanAds(document);
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initDomCleaning, { once: true });
+    document.addEventListener('DOMContentLoaded', scheduleStartupRecovery, { once: true });
   } else {
-    initDomCleaning();
+    scheduleStartupRecovery();
   }
 })(typeof unsafeWindow !== 'undefined' ? unsafeWindow : typeof window !== 'undefined' ? window : globalThis);

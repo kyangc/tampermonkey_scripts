@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网页浏览体验优化
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      1.0.0
+// @version      1.1.0
 // @description  Clean ads and unwanted popups on Manga18fx, SimpCity and Turbo embeds.
 // @author       kyangc
 // @homepageURL  https://github.com/kyangc/tampermonkey_scripts

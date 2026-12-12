@@ -38,6 +38,8 @@
     embeddedCleanScheduled: false,
     embeddedFrameGuardInstalled: false,
     observer: null,
+    pendingRoots: new Set(),
+    pendingTurboNodes: new Set(),
   };
 
   const CLICK_EVENT_TYPES = new Set([
@@ -141,8 +143,6 @@
     'aside',
     'section',
     'article',
-    'li',
-    'div',
   ].join(',');
 
   function normalizeHost(hostname) {
@@ -748,8 +748,18 @@
 
   function removeElement(element) {
     if (!element) return false;
+    if (element.tagName === 'SCRIPT' || element.tagName === 'IFRAME') {
+      neutralizeResource(element);
+      element.remove();
+      return true;
+    }
     const target = findAdContainer(element);
     return hideElement(target);
+  }
+
+  function queryAll(root, selector) {
+    const descendants = root.querySelectorAll(selector);
+    return root.matches?.(selector) ? [root, ...descendants] : descendants;
   }
 
   function cleanLinkedAds(root) {
@@ -757,7 +767,7 @@
 
     let removed = 0;
     const selector = 'a[href], iframe[src], script[src], img[src], [data-href], [data-url]';
-    for (const element of root.querySelectorAll(selector)) {
+    for (const element of queryAll(root, selector)) {
       if (!hasBlockedHref(element)) continue;
       if (removeElement(element)) removed += 1;
     }
@@ -768,7 +778,10 @@
     if (!root || !root.querySelectorAll) return 0;
 
     let removed = 0;
-    for (const element of root.querySelectorAll(TEXT_BANNER_CANDIDATE_SELECTOR)) {
+    for (const element of queryAll(root, TEXT_BANNER_CANDIDATE_SELECTOR)) {
+      if (element.__sacHidden) continue;
+      const text = element.textContent || '';
+      if (text.length === 0 || text.length > CONFIG.bannerTextMaxLength || !isBlockedBannerText(text)) continue;
       if (!isSafeRemovalCandidate(element)) continue;
       if (removeElement(element)) removed += 1;
     }
@@ -779,7 +792,8 @@
     if (!root || !root.querySelectorAll) return 0;
 
     let removed = 0;
-    for (const image of root.querySelectorAll('img, picture img')) {
+    for (const image of queryAll(root, 'img, picture img')) {
+      if (image.__sacHidden) continue;
       const decision = classifyImagePlacement(getImagePlacement(image), getLocationHref());
       if (!decision.blocked) continue;
       if (removeElement(image)) removed += 1;
@@ -798,16 +812,11 @@
     }
   }
 
-  function getVisualBannerPlacement(element) {
-    if (!element || !element.getAttribute) return {};
-    const rect = typeof element.getBoundingClientRect === 'function' ? element.getBoundingClientRect() : {};
+  function getVisualBannerSignals(element) {
     const link = element.closest ? element.closest('a[href], [data-href], [data-url]') : null;
     return {
       ariaLabel: element.getAttribute('aria-label') || '',
-      backgroundImage: getElementBackgroundImage(element),
-      clientHeight: element.clientHeight,
-      clientWidth: element.clientWidth,
-      height: rect.height || element.offsetHeight,
+      backgroundImage: element.style?.backgroundImage || '',
       href:
         (link &&
           (link.getAttribute('href') || link.getAttribute('data-href') || link.getAttribute('data-url') || '')) ||
@@ -818,8 +827,6 @@
       src: element.getAttribute('src') || '',
       text: element.textContent || '',
       title: element.getAttribute('title') || '',
-      top: rect.top,
-      width: rect.width || element.offsetWidth,
     };
   }
 
@@ -839,9 +846,27 @@
       'iframe[src]',
     ].join(',');
 
-    for (const element of root.querySelectorAll(selector)) {
-      const decision = classifyVisualBannerPlacement(getVisualBannerPlacement(element), getLocationHref());
-      if (!decision.blocked) continue;
+    const removals = [];
+    const baseUrl = getLocationHref();
+    for (const element of queryAll(root, selector)) {
+      if (element.__sacHidden) continue;
+      const placement = getVisualBannerSignals(element);
+      if (getVisualAssetUrls(placement).some((url) => classifyNavigationTarget(url, baseUrl).blocked)) {
+        removals.push(element);
+        continue;
+      }
+      const hasAdText = isBlockedImageText(getVisualSearchText(placement));
+      const hints = [element.id, element.className, element.getAttribute('style')].join(' ');
+      if (!hasAdText && !placement.backgroundImage && !/banner|advert|background/i.test(hints)) continue;
+      placement.backgroundImage = getElementBackgroundImage(element);
+      if (!hasAdText && !placement.backgroundImage) continue;
+      const rect = element.getBoundingClientRect();
+      placement.height = rect.height || element.offsetHeight;
+      placement.width = rect.width || element.offsetWidth;
+      placement.top = rect.top;
+      if (classifyVisualBannerPlacement(placement, baseUrl).blocked) removals.push(element);
+    }
+    for (const element of removals) {
       if (removeElement(element)) removed += 1;
     }
     return removed;
@@ -867,7 +892,8 @@
     if (!root || !root.querySelectorAll) return 0;
 
     let cleaned = 0;
-    for (const frame of root.querySelectorAll('iframe')) {
+    for (const frame of queryAll(root, 'iframe')) {
+      if (!isEmptyFrameSrc({ src: frame.getAttribute('src') })) continue;
       const decision = classifyFramePlacement(getFramePlacement(frame), getLocationHref());
       if (decision.action === 'remove') {
         if (removeElement(frame)) cleaned += 1;
@@ -882,7 +908,7 @@
 
     let cleaned = 0;
     const handlerAttributes = ['onclick', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup', 'ontouchstart'];
-    for (const element of root.querySelectorAll(handlerAttributes.map((name) => `[${name}]`).join(','))) {
+    for (const element of queryAll(root, handlerAttributes.map((name) => `[${name}]`).join(','))) {
       const source = handlerAttributes.map((name) => element.getAttribute(name) || '').join('\n');
       if (!source || (!hasBlockedAdLink(element) && !isBlockedBannerText(element.textContent || '') && !hasBlockedCode(source))) {
         continue;
@@ -896,8 +922,9 @@
   }
 
   function cleanAds(root = document) {
-    cleanInlineHandlers(root);
     cleanLinkedAds(root);
+    if (root.isConnected === false || root.__sacHidden) return;
+    cleanInlineHandlers(root);
     cleanImageBanners(root);
     cleanVisualBanners(root);
     cleanFramePopups(root);
@@ -905,11 +932,15 @@
   }
 
   function scheduleClean() {
-    if (state.cleanScheduled) return;
+    if (state.cleanScheduled || !state.pendingRoots.size) return;
     state.cleanScheduled = true;
     const run = () => {
       state.cleanScheduled = false;
-      cleanAds(document);
+      const roots = state.pendingRoots;
+      state.pendingRoots = new Set();
+      for (const root of roots) {
+        if (root.isConnected !== false) cleanAds(root);
+      }
     };
     pageWindow.requestAnimationFrame ? pageWindow.requestAnimationFrame(run) : pageWindow.setTimeout(run, 16);
   }
@@ -955,14 +986,11 @@
     }
 
     return {
-      className: element.getAttribute('class') || '',
       height: rect.height || element.offsetHeight,
       href: element.getAttribute('href') || '',
-      id: element.getAttribute('id') || '',
       position: style.position || '',
       src: element.getAttribute('src') || '',
       tagName: element.tagName || '',
-      text: element.textContent || '',
       viewportHeight: pageWindow.innerHeight || 0,
       viewportWidth: pageWindow.innerWidth || 0,
       width: rect.width || element.offsetWidth,
@@ -970,17 +998,7 @@
     };
   }
 
-  function isBlockedTurboEmbedElement(element) {
-    return classifyTurboEmbedPlacement(getTurboEmbedPlacement(element), getLocationHref()).blocked;
-  }
-
-  function neutralizeTurboEmbedElement(element) {
-    if (!element || element === document.documentElement || element === document.body || element === document.head) {
-      return false;
-    }
-    if (element.__sacTurboBlocked) return false;
-    element.__sacTurboBlocked = true;
-
+  function neutralizeResource(element) {
     if (element.tagName === 'SCRIPT') {
       try {
         element.type = 'application/x-simp-city-ad-cleaner-blocked';
@@ -996,6 +1014,15 @@
         // Ignore detached or locked frame edge cases.
       }
     }
+  }
+
+  function neutralizeTurboEmbedElement(element) {
+    if (!element || element === document.documentElement || element === document.body || element === document.head) {
+      return false;
+    }
+    if (element.__sacTurboBlocked) return false;
+    element.__sacTurboBlocked = true;
+    neutralizeResource(element);
 
     if (element.parentNode) {
       element.parentNode.removeChild(element);
@@ -1011,41 +1038,38 @@
     return false;
   }
 
-  function cleanTurboEmbedAds(root = document) {
-    if (!root || !root.querySelectorAll) return 0;
-
-    let cleaned = 0;
-    const selector = [
-      'script[src]',
-      'iframe',
-      'a[href]',
-      'div',
-      'section',
-      'ins',
-      '[src]',
-      '[href]',
-    ].join(',');
-
-    const candidates = root.matches && root.matches(selector) ? [root, ...root.querySelectorAll(selector)] : root.querySelectorAll(selector);
+  function cleanTurboEmbedAds(candidates) {
+    const removals = [];
     for (const element of candidates) {
-      if (!isBlockedTurboEmbedElement(element)) continue;
-      if (neutralizeTurboEmbedElement(element)) cleaned += 1;
+      if (element.isConnected === false || element.__sacTurboBlocked || element.tagName === 'VIDEO') continue;
+      if (classifyTurboEmbedPlacement(getTurboEmbedPlacement(element), getLocationHref()).blocked) {
+        removals.push(element);
+      }
     }
-    return cleaned;
+    for (const element of removals) neutralizeTurboEmbedElement(element);
   }
 
-  function scheduleTurboEmbedClean() {
+  function queueTurboNode(node, includeSubtree = false) {
+    if (!node || node.nodeType !== 1 || node.tagName === 'VIDEO') return;
+    state.pendingTurboNodes.add(node);
+    if (includeSubtree && typeof node.querySelectorAll === 'function') {
+      for (const descendant of node.querySelectorAll('iframe,div,section,ins,a[href],[src],[href]')) {
+        if (descendant.tagName !== 'VIDEO') state.pendingTurboNodes.add(descendant);
+      }
+    }
     if (state.embeddedCleanScheduled) return;
     state.embeddedCleanScheduled = true;
     const run = () => {
       state.embeddedCleanScheduled = false;
-      cleanTurboEmbedAds(document);
+      const nodes = state.pendingTurboNodes;
+      state.pendingTurboNodes = new Set();
+      cleanTurboEmbedAds(nodes);
     };
     pageWindow.requestAnimationFrame ? pageWindow.requestAnimationFrame(run) : pageWindow.setTimeout(run, 16);
   }
 
   function classifyTurboResourceUrl(value) {
-    return classifyTurboEmbedPlacement({ src: value, tagName: 'SCRIPT' }, getLocationHref());
+    return classifyNavigationTarget(value, getLocationHref());
   }
 
   function installTurboEmbedResourceGuards() {
@@ -1057,7 +1081,7 @@
           const attrName = String(name || '').toLowerCase();
           if ((attrName === 'src' || attrName === 'href') && classifyTurboResourceUrl(value).blocked) {
             nativeSetAttribute.call(this, `data-sac-blocked-${attrName}`, String(value || ''));
-            scheduleTurboEmbedClean();
+            queueTurboNode(this);
             return undefined;
           }
           return nativeSetAttribute.apply(this, arguments);
@@ -1072,24 +1096,27 @@
         const native = nodeProto[method];
         if (typeof native !== 'function') continue;
         nodeProto[method] = function guardedNodeInsert(node) {
-          if (node && node.nodeType === 1 && isBlockedTurboEmbedElement(node)) {
+          if (!node || node.nodeType !== 1) return native.apply(this, arguments);
+          const url = node.getAttribute('src') || node.getAttribute('href');
+          if (url && classifyTurboResourceUrl(url).blocked) {
             neutralizeTurboEmbedElement(node);
-            scheduleTurboEmbedClean();
             return node;
           }
-          return native.apply(this, arguments);
+          const result = native.apply(this, arguments);
+          queueTurboNode(node, true);
+          return result;
         };
       }
       Object.defineProperty(nodeProto, '__sacTurboInsertionGuarded', { value: true });
     }
 
-    guardTurboUrlProperty(pageWindow.HTMLScriptElement && pageWindow.HTMLScriptElement.prototype, 'src', 'SCRIPT');
-    guardTurboUrlProperty(pageWindow.HTMLIFrameElement && pageWindow.HTMLIFrameElement.prototype, 'src', 'IFRAME');
-    guardTurboUrlProperty(pageWindow.HTMLAnchorElement && pageWindow.HTMLAnchorElement.prototype, 'href', 'A');
+    guardTurboUrlProperty(pageWindow.HTMLScriptElement && pageWindow.HTMLScriptElement.prototype, 'src');
+    guardTurboUrlProperty(pageWindow.HTMLIFrameElement && pageWindow.HTMLIFrameElement.prototype, 'src');
+    guardTurboUrlProperty(pageWindow.HTMLAnchorElement && pageWindow.HTMLAnchorElement.prototype, 'href');
     installTurboNetworkGuards();
   }
 
-  function guardTurboUrlProperty(proto, property, tagName) {
+  function guardTurboUrlProperty(proto, property) {
     if (!proto || proto[`__sacTurbo${property}Guarded`]) return;
     const descriptor = Object.getOwnPropertyDescriptor(proto, property);
     if (!descriptor || typeof descriptor.set !== 'function' || !descriptor.configurable) return;
@@ -1103,11 +1130,9 @@
             }
           : undefined,
         set(value) {
-          const placement = { tagName };
-          placement[property] = value;
-          if (classifyTurboEmbedPlacement(placement, getLocationHref()).blocked) {
+          if (classifyTurboResourceUrl(value).blocked) {
             this.setAttribute(`data-sac-blocked-${property}`, String(value || ''));
-            scheduleTurboEmbedClean();
+            queueTurboNode(this);
             return undefined;
           }
           return descriptor.set.call(this, value);
@@ -1125,7 +1150,6 @@
       function guardedTurboFetch(input) {
         const url = typeof input === 'string' ? input : input && input.url;
         if (classifyTurboResourceUrl(url).blocked) {
-          scheduleTurboEmbedClean();
           return Promise.reject(new TypeError('Blocked by SimpCity Ad Cleaner'));
         }
         return nativeFetch.apply(this, arguments);
@@ -1142,7 +1166,6 @@
         xhrProto.open = function guardedTurboXhrOpen(method, url) {
           this.__sacTurboBlocked = classifyTurboResourceUrl(url).blocked;
           if (this.__sacTurboBlocked) {
-            scheduleTurboEmbedClean();
             return nativeOpen.call(this, method, 'about:blank');
           }
           return nativeOpen.apply(this, arguments);
@@ -1166,7 +1189,6 @@
     if (typeof nativeBeacon === 'function' && !nativeBeacon.__sacTurboGuarded) {
       function guardedTurboBeacon(url) {
         if (classifyTurboResourceUrl(url).blocked) {
-          scheduleTurboEmbedClean();
           return false;
         }
         return nativeBeacon.apply(this, arguments);
@@ -1187,12 +1209,12 @@
 
     const observer = new NativeMutationObserver((mutations) => {
       for (const mutation of mutations) {
-        for (const node of mutation.addedNodes) {
-          if (!node || node.nodeType !== 1) continue;
-          cleanTurboEmbedAds(node);
+        if (mutation.type === 'attributes') {
+          queueTurboNode(mutation.target);
+        } else {
+          for (const node of mutation.addedNodes) queueTurboNode(node, true);
         }
       }
-      scheduleTurboEmbedClean();
     });
     observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'href', 'style', 'class'] });
   }
@@ -1203,15 +1225,9 @@
 
     installTurboEmbedResourceGuards();
     installTurboEmbedObserver();
-    cleanTurboEmbedAds(document);
-    pageWindow.setTimeout(scheduleTurboEmbedClean, 0);
-    pageWindow.setTimeout(scheduleTurboEmbedClean, CONFIG.storageCleanDelayMs);
-    let cleanPasses = 0;
-    const cleanInterval = pageWindow.setInterval(() => {
-      cleanPasses += 1;
-      cleanTurboEmbedAds(document);
-      if (cleanPasses >= 80) pageWindow.clearInterval(cleanInterval);
-    }, 250);
+    const recover = () => cleanTurboEmbedAds(document.querySelectorAll('iframe,div,section,ins,[src],[href]'));
+    recover();
+    for (const delay of [100, 600, 2000, 5000]) pageWindow.setTimeout(recover, delay);
 
     const nativeOpen = pageWindow.open;
     if (typeof nativeOpen === 'function' && !nativeOpen.__sacEmbeddedGuarded) {
@@ -1283,13 +1299,11 @@
     event.stopPropagation();
     if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
     removeElement(target);
-    scheduleClean();
   }
 
   function isolateLinkEvent(event) {
     event.stopPropagation();
     if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
-    scheduleClean();
   }
 
   function installClickGuard() {
@@ -1322,7 +1336,6 @@
     function guardedOpen(url) {
       const decision = classifyNavigationTarget(url, getLocationHref());
       if (decision.blocked) {
-        scheduleClean();
         return null;
       }
       return nativeOpen.apply(this, arguments);
@@ -1346,7 +1359,6 @@
           value(url) {
             const decision = classifyNavigationTarget(url, getLocationHref());
             if (decision.blocked) {
-              scheduleClean();
               return undefined;
             }
             return native.call(this, url);
@@ -1373,7 +1385,6 @@
       const decision = classifyClickNavigation(getElementNavigationInfo(this), getLocationHref());
       if (decision.action === 'block') {
         removeElement(this);
-        scheduleClean();
         return undefined;
       }
       return nativeClick.apply(this, arguments);
@@ -1410,7 +1421,6 @@
 
     proto.addEventListener = function guardedAddEventListener(type, listener, options) {
       if (CLICK_EVENT_TYPES.has(String(type)) && hasBlockedCode(listenerToString(listener))) {
-        scheduleClean();
         return undefined;
       }
       return nativeAddEventListener.call(this, type, listener, options);
@@ -1435,10 +1445,10 @@
       for (const mutation of mutations) {
         for (const node of mutation.addedNodes) {
           if (!node || node.nodeType !== 1) continue;
-          cleanAds(node);
+          state.pendingRoots.add(node);
         }
-        if (mutation.addedNodes.length) scheduleClean();
       }
+      scheduleClean();
     });
     state.observer.observe(document.documentElement, { childList: true, subtree: true });
   }
@@ -1448,7 +1458,7 @@
     installClickGuard();
     installObserver();
     cleanAds(document);
-    pageWindow.setTimeout(scheduleClean, CONFIG.storageCleanDelayMs);
+    pageWindow.setTimeout(() => cleanAds(document), CONFIG.storageCleanDelayMs);
   }
 
   if (isEmbeddedFramePage()) {

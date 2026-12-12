@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M-Team Torrent List Enhancer
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.2.0
+// @version      0.2.1
 // @description  Highlight new hot M-Team torrents, dim viewed rows, and send torrents to Personal Cloud qBittorrent with category selection.
 // @author       kyangc
 // @homepageURL  https://github.com/kyangc/tampermonkey_scripts
@@ -465,17 +465,34 @@
       }
 
       .mte-bt-dl-anchor {
-        margin-right: 2px !important;
+        margin-right: 0 !important;
       }
 
       .mte-bt-btn {
+        appearance: none !important;
+        -webkit-appearance: none !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 6px;
+        vertical-align: middle;
+        font-family: inherit !important;
+        line-height: 1 !important;
+        box-sizing: border-box !important;
+        outline: none !important;
+        cursor: pointer !important;
+        transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+      }
+
+      .mte-bt-btn .mte-bt-icon-holder {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 4px;
-        vertical-align: middle;
-        cursor: pointer;
-        transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+        line-height: 0;
+      }
+
+      .mte-bt-btn:focus-visible {
+        box-shadow: 0 0 0 2px rgba(246, 202, 96, 0.45) !important;
       }
 
       .mte-bt-btn-row {
@@ -483,37 +500,62 @@
         min-width: 24px !important;
         height: 24px !important;
         padding: 0 !important;
-        margin-right: 4px !important;
-        color: var(--mt-icon-color, #6b7280) !important;
+        margin: 0 0 0 2px !important;
+        border: 1px solid transparent !important;
+        border-radius: 4px !important;
+        background: transparent !important;
+        box-shadow: none !important;
+        color: var(--mt-icon-color, #cbb89c) !important;
       }
 
       .mte-bt-btn-row:hover {
-        color: #1677ff !important;
+        background: var(--highlight-bg, rgba(246, 202, 96, 0.18)) !important;
+        color: var(--mt-text-base, #000) !important;
       }
 
       .mte-bt-btn-detail {
-        border-color: rgba(22, 119, 255, 0.45) !important;
-        color: #1677ff !important;
+        height: 32px !important;
+        padding: 0 14px !important;
+        border-radius: 6px !important;
+        border: 1px solid var(--mt-line-color, #e8e1d7) !important;
+        background: var(--bg-1, #fcf9f6) !important;
+        color: var(--mt-text-base, #000) !important;
+        font-size: 14px !important;
+        font-weight: 600 !important;
+        box-shadow: 0 2px 0 rgba(0, 0, 0, 0.02) !important;
       }
 
       .mte-bt-btn-detail:hover {
-        border-color: #1677ff !important;
-        background: rgba(22, 119, 255, 0.08) !important;
+        border-color: #e6b84c !important;
+        background: rgba(246, 202, 96, 0.2) !important;
+        color: var(--mt-text-base, #000) !important;
+      }
+
+      .mte-bt-btn-detail:active {
+        transform: translateY(0.5px);
       }
 
       .mte-bt-btn[data-mte-state="loading"] {
-        opacity: 0.65;
+        opacity: 0.68;
         pointer-events: none;
       }
 
       .mte-bt-btn[data-mte-state="success"] {
-        color: #16a34a !important;
-        border-color: rgba(22, 163, 74, 0.45) !important;
+        color: #15803d !important;
+      }
+
+      .mte-bt-btn-detail[data-mte-state="success"] {
+        border-color: rgba(21, 128, 61, 0.45) !important;
+        background: rgba(22, 163, 74, 0.08) !important;
       }
 
       .mte-bt-btn[data-mte-state="error"] {
         color: #dc2626 !important;
-        border-color: rgba(220, 38, 38, 0.5) !important;
+      }
+
+      .mte-bt-btn-detail[data-mte-state="error"] {
+        border-color: rgba(220, 38, 38, 0.45) !important;
+        background: rgba(220, 38, 38, 0.08) !important;
       }
 
       .mte-bt-spin {
@@ -527,27 +569,30 @@
       .mte-bt-popover {
         position: fixed;
         z-index: 99999;
-        width: 224px;
-        background: var(--bg-1, #1f232b);
-        color: var(--mt-text-base, #e5e7eb);
-        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.14));
+        width: 228px;
+        color-scheme: light dark;
+        background: var(--bg-1, #fcf9f6);
+        color: var(--mt-text-base, #111827);
+        border: 1px solid var(--mt-line-color, #e8e1d7);
         border-radius: 10px;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
         padding: 6px;
         font-size: 13px;
         line-height: 1.4;
       }
 
       .mte-bt-popover-header {
-        padding: 4px 8px 6px;
+        padding: 5px 8px 7px;
         font-size: 12px;
         font-weight: 600;
-        opacity: 0.78;
-        border-bottom: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.1));
+        opacity: 0.72;
+        border-bottom: 1px solid var(--mt-line-color, #e8e1d7);
         margin-bottom: 4px;
       }
 
       .mte-bt-cat-item {
+        appearance: none;
+        -webkit-appearance: none;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -559,11 +604,13 @@
         color: inherit;
         cursor: pointer;
         text-align: left;
+        font-family: inherit;
         font-size: 13px;
+        transition: background-color 0.12s ease;
       }
 
       .mte-bt-cat-item:hover {
-        background: rgba(22, 119, 255, 0.16);
+        background: var(--highlight-bg, rgba(246, 202, 96, 0.22));
       }
 
       .mte-bt-cat-main {
@@ -578,32 +625,36 @@
 
       .mte-bt-cat-hint {
         font-size: 11px;
-        opacity: 0.68;
+        opacity: 0.65;
       }
 
       .mte-bt-cat-badge {
         font-size: 11px;
-        padding: 1px 6px;
+        padding: 1px 7px;
         border-radius: 999px;
-        background: rgba(22, 119, 255, 0.2);
-        color: #60a5fa;
+        background: rgba(246, 202, 96, 0.34);
+        border: 1px solid rgba(230, 184, 76, 0.48);
+        color: #8a5600;
         font-weight: 600;
       }
 
       .mte-bt-popover-footer {
         margin-top: 4px;
         padding-top: 4px;
-        border-top: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.1));
+        border-top: 1px solid var(--mt-line-color, #e8e1d7);
       }
 
       .mte-bt-cfg-btn {
+        appearance: none;
+        -webkit-appearance: none;
         width: 100%;
-        padding: 5px 8px;
+        padding: 6px 8px;
         border: 0;
         border-radius: 6px;
         background: transparent;
         color: inherit;
-        opacity: 0.75;
+        opacity: 0.72;
+        font-family: inherit;
         font-size: 12px;
         cursor: pointer;
         text-align: left;
@@ -611,14 +662,14 @@
 
       .mte-bt-cfg-btn:hover {
         opacity: 1;
-        background: rgba(255, 255, 255, 0.08);
+        background: var(--highlight-bg, rgba(246, 202, 96, 0.18));
       }
 
       .mte-bt-modal-backdrop {
         position: fixed;
         inset: 0;
         z-index: 100000;
-        background: rgba(0, 0, 0, 0.55);
+        background: rgba(0, 0, 0, 0.48);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -628,11 +679,12 @@
       .mte-bt-modal {
         width: 100%;
         max-width: 420px;
-        background: var(--bg-1, #1f232b);
-        color: var(--mt-text-base, #e5e7eb);
-        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.16));
+        color-scheme: light dark;
+        background: var(--bg-1, #fcf9f6);
+        color: var(--mt-text-base, #111827);
+        border: 1px solid var(--mt-line-color, #e8e1d7);
         border-radius: 12px;
-        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
         padding: 18px;
         font-size: 13px;
       }
@@ -644,7 +696,7 @@
 
       .mte-bt-modal p {
         margin: 0 0 14px;
-        opacity: 0.78;
+        opacity: 0.75;
         font-size: 12px;
       }
 
@@ -664,10 +716,17 @@
         box-sizing: border-box;
         padding: 8px 10px;
         border-radius: 6px;
-        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.2));
-        background: rgba(0, 0, 0, 0.2);
+        border: 1px solid var(--mt-line-color, #e8e1d7);
+        background: var(--highlight-bg, #f9f5f1);
         color: inherit;
+        font-family: inherit;
         font-size: 13px;
+        outline: none;
+      }
+
+      .mte-bt-field input:focus {
+        border-color: #e6b84c;
+        box-shadow: 0 0 0 2px rgba(246, 202, 96, 0.3);
       }
 
       .mte-bt-modal-actions {
@@ -678,45 +737,60 @@
       }
 
       .mte-bt-modal-btn {
+        appearance: none;
+        -webkit-appearance: none;
         padding: 6px 14px;
         border-radius: 6px;
-        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.2));
-        background: transparent;
+        border: 1px solid var(--mt-line-color, #e8e1d7);
+        background: var(--bg-1, #fcf9f6);
         color: inherit;
         cursor: pointer;
+        font-family: inherit;
         font-size: 13px;
+        font-weight: 600;
+      }
+
+      .mte-bt-modal-btn:hover {
+        background: var(--highlight-bg, rgba(0, 0, 0, 0.04));
       }
 
       .mte-bt-modal-btn.primary {
-        background: #1677ff;
-        border-color: #1677ff;
-        color: #fff;
+        background: #f6ca60;
+        border-color: #f6ca60;
+        color: #000;
         font-weight: 600;
+      }
+
+      .mte-bt-modal-btn.primary:hover {
+        background: #eab949;
+        border-color: #eab949;
       }
 
       .mte-bt-toast {
         position: fixed;
         right: 20px;
-        bottom: 20px;
+        bottom: 66px;
         z-index: 100001;
         max-width: 380px;
         padding: 10px 14px;
         border-radius: 8px;
-        background: #111827;
-        color: #f9fafb;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+        color-scheme: light dark;
+        background: var(--bg-1, #fcf9f6);
+        color: var(--mt-text-base, #111827);
+        border: 1px solid var(--mt-line-color, #e8e1d7);
+        border-left-width: 4px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
         font-size: 13px;
         line-height: 1.4;
         word-break: break-word;
       }
 
       .mte-bt-toast.ok {
-        border-color: rgba(34, 197, 94, 0.55);
+        border-left-color: #16a34a;
       }
 
       .mte-bt-toast.err {
-        border-color: rgba(239, 68, 68, 0.6);
+        border-left-color: #dc2626;
       }
     `;
   }
@@ -759,7 +833,7 @@
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('fill', 'none');
     svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-width', '1.85');
     svg.setAttribute('stroke-linecap', 'round');
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
@@ -769,9 +843,9 @@
       const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
       circle.setAttribute('cx', '12');
       circle.setAttribute('cy', '12');
-      circle.setAttribute('r', '9');
-      circle.setAttribute('stroke-dasharray', '40');
-      circle.setAttribute('stroke-dashoffset', '14');
+      circle.setAttribute('r', '8.5');
+      circle.setAttribute('stroke-dasharray', '38');
+      circle.setAttribute('stroke-dashoffset', '12');
       svg.appendChild(circle);
       return svg;
     }
@@ -790,17 +864,11 @@
       return svg;
     }
 
-    const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    p1.setAttribute('d', 'M12 3v11m0 0l-4-4m4 4l4-4');
-    const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    p2.setAttribute('d', 'M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2');
-    const badge = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    badge.setAttribute('cx', '19');
-    badge.setAttribute('cy', '5');
-    badge.setAttribute('r', '2.5');
-    badge.setAttribute('fill', 'currentColor');
-    badge.setAttribute('stroke', 'none');
-    svg.append(p1, p2, badge);
+    const cloud = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    cloud.setAttribute('d', 'M7 16.5a4 4 0 0 1-.8-7.92A5.5 5.5 0 0 1 16.9 7.2a3.75 3.75 0 0 1 .6 7.3');
+    const shaft = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    shaft.setAttribute('d', 'M12 11.5v8m0-8-2.75 2.75M12 11.5l2.75 2.75');
+    svg.append(cloud, shaft);
     return svg;
   }
 

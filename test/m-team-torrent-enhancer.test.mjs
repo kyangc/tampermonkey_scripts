@@ -358,6 +358,8 @@ test('style sheet does not reset row-level CSS variables on cells and defines BT
   assert.doesNotMatch(styleText, /tr\.mte-row > td \{[^}]*--mte-viewed-alpha:\s*0;/s);
   assert.match(styleText, /\.mte-bt-btn/);
   assert.match(styleText, /\.mte-bt-popover/);
+  assert.match(styleText, /\.mte-bt-detail-space[^}]*flex-wrap:\s*wrap\s*!important/s);
+  assert.match(styleText, /\.mte-bt-btn-detail[^}]*white-space:\s*nowrap\s*!important/s);
 });
 
 test('recognizes browse pages and detail items', () => {

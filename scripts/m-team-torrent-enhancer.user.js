@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M-Team Torrent List Enhancer
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.2.1
+// @version      0.2.2
 // @description  Highlight new hot M-Team torrents, dim viewed rows, and send torrents to Personal Cloud qBittorrent with category selection.
 // @author       kyangc
 // @homepageURL  https://github.com/kyangc/tampermonkey_scripts
@@ -475,6 +475,8 @@
         align-items: center !important;
         justify-content: center !important;
         gap: 6px;
+        flex-shrink: 0 !important;
+        white-space: nowrap !important;
         vertical-align: middle;
         font-family: inherit !important;
         line-height: 1 !important;
@@ -482,6 +484,20 @@
         outline: none !important;
         cursor: pointer !important;
         transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+      }
+
+      .mte-bt-btn .mte-bt-label {
+        white-space: nowrap !important;
+      }
+
+      .mte-bt-detail-space,
+      .ant-space:has(.mte-bt-detail-item) {
+        flex-wrap: wrap !important;
+        row-gap: 8px !important;
+      }
+
+      .mte-bt-detail-item {
+        flex-shrink: 0 !important;
       }
 
       .mte-bt-btn .mte-bt-icon-holder {
@@ -514,8 +530,11 @@
       }
 
       .mte-bt-btn-detail {
+        width: auto !important;
         height: 32px !important;
         padding: 0 14px !important;
+        flex-shrink: 0 !important;
+        white-space: nowrap !important;
         border-radius: 6px !important;
         border: 1px solid var(--mt-line-color, #e8e1d7) !important;
         background: var(--bg-1, #fcf9f6) !important;
@@ -1545,6 +1564,7 @@
 
     const spaceItem = dlBtn.closest('.ant-space-item');
     if (!spaceItem) return;
+    spaceItem.parentElement?.classList?.add('mte-bt-detail-space');
 
     const wrapper = document.createElement('div');
     wrapper.className = 'ant-space-item mte-bt-detail-item';

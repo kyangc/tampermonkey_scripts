@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | **网页浏览体验优化** | 清理 Manga18fx、SimpCity 和 Turbo 嵌入播放器的广告与弹窗 | [安装](https://raw.githubusercontent.com/kyangc/tampermonkey_scripts/main/scripts/website-cleanup.user.js) |
 | **MXGA** | 在 X 上过滤内容、生成推文分享图、下载视频 | [安装](https://raw.githubusercontent.com/kyangc/tampermonkey_scripts/main/scripts/make-x-great-again.user.js) |
-| **M-Team 增强** | 高亮新热种，置灰已访问的种子 | [安装](https://raw.githubusercontent.com/kyangc/tampermonkey_scripts/main/scripts/m-team-torrent-enhancer.user.js) |
+| **M-Team 增强** | 高亮新热种，置灰已访问种子，并在下载旁一键选分类推送到 Personal Cloud BT | [安装](https://raw.githubusercontent.com/kyangc/tampermonkey_scripts/main/scripts/m-team-torrent-enhancer.user.js) |
 | **Telegram WebK 下载器** | 单条或批量下载当前聊天的图片、视频和文档 | [安装](https://raw.githubusercontent.com/kyangc/tampermonkey_scripts/main/scripts/telegram-webk-media-downloader.user.js) |
 
 ### 网页浏览体验优化
@@ -27,7 +27,7 @@
 
 - **适用网站**：桌面 Chrome / Edge 上的 `x.com` 和 `twitter.com`。
 - **内容过滤**：按关键词和账号屏蔽内容，也可选中推文文字直接屏蔽短语。
-- **分享图**：从推文分享菜单生成图片卡片，方便保存和分享。
+- **分享图**：从推文分享菜单生成图片卡片（支持浅色/暗色主题切换），方便保存和分享。
 - **视频下载**：从分享菜单打开 cobalt 下载，也可连接自己的下载服务。
 - **规则管理**：点击页面边缘的 **MXGA** 按钮设置；默认保存在本机；连接多端同步后，关键词、屏蔽账号和 cobalt 配置一起同步。
 - **使用说明**：请勿与原版 MXGA 扩展同时启用。[查看详细用法](docs/mxga.md)。
@@ -35,8 +35,9 @@
 ### M-Team 增强
 
 - **适用网站**：`kp.m-team.cc`。
-- **新热种高亮**：在列表中突出显示新发布的热门种子。
-- **已访问置灰**：访问详情后，对应种子行轻度置灰，方便辨认看过的内容。
+- **新热种高亮**：在所有 `/browse*` 列表中突出显示新发布的热门种子。
+- **已访问置灰**：访问详情后，对应种子行轻度置灰；支持 `Alt + 点击` 快速切换已看状态，并可通过右下角开关一键隐藏/显示已看条目。
+- **发到 Personal Cloud BT**：在所有 `/browse*` 列表行操作列与 `/detail/*` 详情页下载按钮旁注入「发到 BT」按钮，点击后选择 qBittorrent 分类（`av` / `porn` / `movie` / `tv` / `other`，自动标注推荐分类），经私有云 Actions 网关推送到家用 qBittorrent 开始下载（扩展菜单或首次推送可配置网关与 Bearer Token）。
 
 ### Telegram WebK 下载器
 

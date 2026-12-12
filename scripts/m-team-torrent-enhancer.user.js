@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         M-Team Torrent List Enhancer
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.1.8
-// @description  Highlight new hot M-Team torrents and dim viewed torrent rows.
+// @version      0.2.0
+// @description  Highlight new hot M-Team torrents, dim viewed rows, and send torrents to Personal Cloud qBittorrent with category selection.
 // @author       kyangc
 // @homepageURL  https://github.com/kyangc/tampermonkey_scripts
 // @supportURL   https://github.com/kyangc/tampermonkey_scripts/issues
@@ -11,6 +11,12 @@
 // @match        https://kp.m-team.cc/*
 // @run-at       document-start
 // @grant        unsafeWindow
+// @grant        GM.getValue
+// @grant        GM.setValue
+// @grant        GM.xmlHttpRequest
+// @grant        GM.registerMenuCommand
+// @connect      actions.kyangc.net
+// @connect      *
 // ==/UserScript==
 
 (function mTeamTorrentEnhancer(global) {
@@ -30,17 +36,83 @@
       leechers: 0.25,
       comments: 0.15,
     },
+    maxCachedTorrents: 2000,
     maxViewedEntries: 4000,
     viewedStorageKey: 'm-team:torrent-enhancer:viewed:v1',
+    prefsStorageKey: 'm-team:torrent-enhancer:prefs:v1',
     viewedOverlayAlpha: 0.18,
+    defaultGatewayUrl: 'https://actions.kyangc.net',
+    gatewayStorageKey: 'm-team:actions-gateway:config:v1',
+    gatewayTimeoutMs: 30000,
   };
 
+  const BT_CATEGORIES = Object.freeze([
+    { id: 'av', label: 'AV', hint: '番号 · MDC 刮削' },
+    { id: 'porn', label: '成人', hint: '非番号 · 自动整理' },
+    { id: 'movie', label: '电影', hint: 'TMM 刮削' },
+    { id: 'tv', label: '剧集', hint: 'TMM 刮削' },
+    { id: 'other', label: '其他', hint: '仅下载做种，不入库' },
+  ]);
+
+  const MTEAM_CATEGORY_MAP = new Map([
+    // AV (with/without code -> MDC)
+    ['115', 'av'],
+    ['120', 'av'],
+    ['410', 'av'],
+    ['424', 'av'],
+    ['426', 'av'],
+    ['429', 'av'],
+    ['430', 'av'],
+    ['431', 'av'],
+    ['432', 'av'],
+    ['437', 'av'],
+    // Non-code adult (0Day, IV, H-ACG) -> porn
+    ['436', 'porn'],
+    ['440', 'porn'],
+    ['445', 'porn'],
+    ['425', 'porn'],
+    ['433', 'porn'],
+    ['446', 'porn'],
+    ['411', 'porn'],
+    ['412', 'porn'],
+    ['413', 'porn'],
+    // Movies -> movie
+    ['100', 'movie'],
+    ['401', 'movie'],
+    ['419', 'movie'],
+    ['420', 'movie'],
+    ['421', 'movie'],
+    ['439', 'movie'],
+    // TV / Documentary / Anime -> tv
+    ['105', 'tv'],
+    ['402', 'tv'],
+    ['403', 'tv'],
+    ['435', 'tv'],
+    ['438', 'tv'],
+    ['444', 'tv'],
+    ['404', 'tv'],
+    ['449', 'tv'],
+    ['405', 'tv'],
+    ['453', 'tv'],
+  ]);
+
   const DAY_MS = 24 * 60 * 60 * 1000;
+  const pageWindow = global;
+  const gmApi = typeof GM !== 'undefined' ? GM : null;
+
   const state = {
     enhanceScheduled: false,
     observer: null,
     torrentsById: new Map(),
     viewedStore: null,
+    hideViewed: false,
+    gatewayConfig: null,
+    pushedById: new Map(),
+    popover: null,
+    activeAnchorBtn: null,
+    modal: null,
+    toastEl: null,
+    toastTimer: null,
   };
 
   function clamp(value, min, max) {
@@ -89,6 +161,97 @@
     const items = data.data || data.list || data.records || data.torrents;
     if (!Array.isArray(items)) return [];
     return items.filter((item) => item && item.id != null);
+  }
+
+  function extractDetailItem(payload) {
+    if (!payload || typeof payload !== 'object') return null;
+    const item = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+    if (!item || item.id == null) return null;
+    return item;
+  }
+
+  function extractTorrentCategoryId(torrent) {
+    if (!torrent || typeof torrent !== 'object') return '';
+    const raw = torrent.category && typeof torrent.category === 'object' ? torrent.category.id : torrent.category;
+    return raw == null ? '' : String(raw).trim();
+  }
+
+  function isBrowsePage(pathname = pageWindow.location?.pathname) {
+    return /^\/browse(?:\/|$)/.test(pathname);
+  }
+
+  function suggestBtCategory({ categoryId, pathname } = {}) {
+    const cat = categoryId == null ? '' : String(categoryId).trim();
+    if (cat && MTEAM_CATEGORY_MAP.has(cat)) {
+      return MTEAM_CATEGORY_MAP.get(cat);
+    }
+    const path = String(pathname || '');
+    if (path.startsWith('/browse/movie')) return 'movie';
+    if (path.startsWith('/browse/tvshow')) return 'tv';
+    if (path.startsWith('/browse/adult')) return 'av';
+    return 'other';
+  }
+
+  function normalizeGatewayBaseUrl(url) {
+    const trimmed = String(url ?? '').trim() || CONFIG.defaultGatewayUrl;
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Gateway URL must use http:// or https://');
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  }
+
+  function buildMteamDownloadRequest({ baseUrl, token, torrentId, category, paused = false }) {
+    const normalizedBase = normalizeGatewayBaseUrl(baseUrl);
+    const trimmedToken = String(token || '').trim();
+    if (!trimmedToken) {
+      throw new Error('Missing gateway Bearer token');
+    }
+    const id = String(torrentId || '').trim();
+    if (!/^\d{1,12}$/.test(id)) {
+      throw new Error('Invalid torrent id');
+    }
+    const cat = String(category || '').trim();
+    if (!BT_CATEGORIES.some((entry) => entry.id === cat)) {
+      throw new Error(`Unsupported category: ${cat}`);
+    }
+    return {
+      url: `${normalizedBase}/v1/actions/mteam.download`,
+      headers: {
+        Authorization: `Bearer ${trimmedToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        torrent_id: id,
+        category: cat,
+        paused: Boolean(paused),
+      }),
+    };
+  }
+
+  function parseGatewayResponse(status, responseText) {
+    let data = null;
+    try {
+      data = JSON.parse(String(responseText || ''));
+    } catch (_error) {
+      data = null;
+    }
+    if (status >= 200 && status < 300 && data && data.ok) {
+      const label = data.torrent_name || data.filename || `#${data.torrent_id || ''}`;
+      return {
+        ok: true,
+        status,
+        data,
+        message: `已推送到 BT [${data.category}]: ${label}`,
+      };
+    }
+    const fallback = status === 401 ? 'Token 无效或已过期，请重新配置网关' : `推送失败 (HTTP ${status || 'network'})`;
+    return {
+      ok: false,
+      status,
+      data,
+      message: (data && (data.message || data.error)) || fallback,
+    };
   }
 
   function computeHotnessScore(torrent, now = Date.now()) {
@@ -224,6 +387,18 @@
     return pruneViewedStore(next, options);
   }
 
+  function unmarkViewedInStore(store, id, options = {}) {
+    const next = normalizeViewedStore(store);
+    delete next[String(id)];
+    return pruneViewedStore(next, options);
+  }
+
+  function toggleViewedInStore(store, id, timestamp = Date.now(), options = {}) {
+    return isViewedInStore(store, id)
+      ? unmarkViewedInStore(store, id, options)
+      : markViewedInStore(store, id, timestamp, options);
+  }
+
   function isViewedInStore(store, id) {
     if (!id || !store || typeof store !== 'object') return false;
     return Object.prototype.hasOwnProperty.call(store, String(id));
@@ -258,20 +433,315 @@
       tr.mte-viewed-row a[href*="/detail/"] {
         opacity: 0.78;
       }
+
+      html.mte-hide-viewed tr.mte-viewed-row {
+        display: none !important;
+      }
+
+      #mte-hide-viewed-toggle {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        z-index: 9998;
+        padding: 7px 14px;
+        color-scheme: light dark;
+        color: var(--mt-text-base, CanvasText);
+        background: var(--bg-1, Canvas);
+        border: 1px solid var(--mt-line-color, rgba(128, 128, 128, 0.4));
+        border-radius: 999px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+        font-size: 13px;
+        line-height: 1.4;
+        cursor: pointer;
+      }
+
+      #mte-hide-viewed-toggle:hover,
+      #mte-hide-viewed-toggle[aria-pressed="true"] {
+        border-color: #1677ff;
+      }
+
+      td.mte-ops-cell {
+        white-space: nowrap !important;
+      }
+
+      .mte-bt-dl-anchor {
+        margin-right: 2px !important;
+      }
+
+      .mte-bt-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        vertical-align: middle;
+        cursor: pointer;
+        transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+      }
+
+      .mte-bt-btn-row {
+        width: 24px !important;
+        min-width: 24px !important;
+        height: 24px !important;
+        padding: 0 !important;
+        margin-right: 4px !important;
+        color: var(--mt-icon-color, #6b7280) !important;
+      }
+
+      .mte-bt-btn-row:hover {
+        color: #1677ff !important;
+      }
+
+      .mte-bt-btn-detail {
+        border-color: rgba(22, 119, 255, 0.45) !important;
+        color: #1677ff !important;
+      }
+
+      .mte-bt-btn-detail:hover {
+        border-color: #1677ff !important;
+        background: rgba(22, 119, 255, 0.08) !important;
+      }
+
+      .mte-bt-btn[data-mte-state="loading"] {
+        opacity: 0.65;
+        pointer-events: none;
+      }
+
+      .mte-bt-btn[data-mte-state="success"] {
+        color: #16a34a !important;
+        border-color: rgba(22, 163, 74, 0.45) !important;
+      }
+
+      .mte-bt-btn[data-mte-state="error"] {
+        color: #dc2626 !important;
+        border-color: rgba(220, 38, 38, 0.5) !important;
+      }
+
+      .mte-bt-spin {
+        animation: mteSpin 0.9s linear infinite;
+      }
+
+      @keyframes mteSpin {
+        to { transform: rotate(360deg); }
+      }
+
+      .mte-bt-popover {
+        position: fixed;
+        z-index: 99999;
+        width: 224px;
+        background: var(--bg-1, #1f232b);
+        color: var(--mt-text-base, #e5e7eb);
+        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.14));
+        border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        padding: 6px;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+
+      .mte-bt-popover-header {
+        padding: 4px 8px 6px;
+        font-size: 12px;
+        font-weight: 600;
+        opacity: 0.78;
+        border-bottom: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.1));
+        margin-bottom: 4px;
+      }
+
+      .mte-bt-cat-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        padding: 7px 8px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        text-align: left;
+        font-size: 13px;
+      }
+
+      .mte-bt-cat-item:hover {
+        background: rgba(22, 119, 255, 0.16);
+      }
+
+      .mte-bt-cat-main {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+
+      .mte-bt-cat-title {
+        font-weight: 600;
+      }
+
+      .mte-bt-cat-hint {
+        font-size: 11px;
+        opacity: 0.68;
+      }
+
+      .mte-bt-cat-badge {
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: rgba(22, 119, 255, 0.2);
+        color: #60a5fa;
+        font-weight: 600;
+      }
+
+      .mte-bt-popover-footer {
+        margin-top: 4px;
+        padding-top: 4px;
+        border-top: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.1));
+      }
+
+      .mte-bt-cfg-btn {
+        width: 100%;
+        padding: 5px 8px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: inherit;
+        opacity: 0.75;
+        font-size: 12px;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .mte-bt-cfg-btn:hover {
+        opacity: 1;
+        background: rgba(255, 255, 255, 0.08);
+      }
+
+      .mte-bt-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 100000;
+        background: rgba(0, 0, 0, 0.55);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+      }
+
+      .mte-bt-modal {
+        width: 100%;
+        max-width: 420px;
+        background: var(--bg-1, #1f232b);
+        color: var(--mt-text-base, #e5e7eb);
+        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.16));
+        border-radius: 12px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        padding: 18px;
+        font-size: 13px;
+      }
+
+      .mte-bt-modal h3 {
+        margin: 0 0 8px;
+        font-size: 15px;
+      }
+
+      .mte-bt-modal p {
+        margin: 0 0 14px;
+        opacity: 0.78;
+        font-size: 12px;
+      }
+
+      .mte-bt-field {
+        margin-bottom: 12px;
+      }
+
+      .mte-bt-field label {
+        display: block;
+        margin-bottom: 5px;
+        font-weight: 600;
+        font-size: 12px;
+      }
+
+      .mte-bt-field input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.2));
+        background: rgba(0, 0, 0, 0.2);
+        color: inherit;
+        font-size: 13px;
+      }
+
+      .mte-bt-modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 14px;
+      }
+
+      .mte-bt-modal-btn {
+        padding: 6px 14px;
+        border-radius: 6px;
+        border: 1px solid var(--mt-line-color, rgba(255, 255, 255, 0.2));
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        font-size: 13px;
+      }
+
+      .mte-bt-modal-btn.primary {
+        background: #1677ff;
+        border-color: #1677ff;
+        color: #fff;
+        font-weight: 600;
+      }
+
+      .mte-bt-toast {
+        position: fixed;
+        right: 20px;
+        bottom: 20px;
+        z-index: 100001;
+        max-width: 380px;
+        padding: 10px 14px;
+        border-radius: 8px;
+        background: #111827;
+        color: #f9fafb;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+        font-size: 13px;
+        line-height: 1.4;
+        word-break: break-word;
+      }
+
+      .mte-bt-toast.ok {
+        border-color: rgba(34, 197, 94, 0.55);
+      }
+
+      .mte-bt-toast.err {
+        border-color: rgba(239, 68, 68, 0.6);
+      }
     `;
   }
 
   const core = {
+    BT_CATEGORIES,
+    buildMteamDownloadRequest,
     computeHotnessScore,
     computeRowVisualState,
+    extractDetailItem,
     extractSearchItems,
-    getTorrentIdFromUrl,
+    extractTorrentCategoryId,
     getRouteUpdate,
     getStyleText,
+    getTorrentIdFromUrl,
+    isBrowsePage,
     isViewedInStore,
     markViewedInStore,
+    normalizeGatewayBaseUrl,
+    parseGatewayResponse,
     parseTimestamp,
     pruneViewedStore,
+    suggestBtCategory,
+    toggleViewedInStore,
+    unmarkViewedInStore,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -280,8 +750,59 @@
 
   if (!global || !global.document) return;
 
-  const pageWindow = global;
   const document = pageWindow.document;
+
+  function createBtIconSvg(kind = 'send') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+
+    if (kind === 'loading') {
+      svg.classList.add('mte-bt-spin');
+      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      circle.setAttribute('cx', '12');
+      circle.setAttribute('cy', '12');
+      circle.setAttribute('r', '9');
+      circle.setAttribute('stroke-dasharray', '40');
+      circle.setAttribute('stroke-dashoffset', '14');
+      svg.appendChild(circle);
+      return svg;
+    }
+
+    if (kind === 'success') {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', 'M20 6L9 17l-5-5');
+      svg.appendChild(path);
+      return svg;
+    }
+
+    if (kind === 'error') {
+      const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p1.setAttribute('d', 'M18 6L6 18M6 6l12 12');
+      svg.appendChild(p1);
+      return svg;
+    }
+
+    const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p1.setAttribute('d', 'M12 3v11m0 0l-4-4m4 4l4-4');
+    const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p2.setAttribute('d', 'M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2');
+    const badge = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    badge.setAttribute('cx', '19');
+    badge.setAttribute('cy', '5');
+    badge.setAttribute('r', '2.5');
+    badge.setAttribute('fill', 'currentColor');
+    badge.setAttribute('stroke', 'none');
+    svg.append(p1, p2, badge);
+    return svg;
+  }
 
   function isSearchApiUrl(url) {
     if (!url) return false;
@@ -289,6 +810,15 @@
       return new URL(String(url), pageWindow.location.href).pathname.endsWith('/api/torrent/search');
     } catch (_error) {
       return String(url).includes('/api/torrent/search');
+    }
+  }
+
+  function isDetailApiUrl(url) {
+    if (!url) return false;
+    try {
+      return new URL(String(url), pageWindow.location.href).pathname.endsWith('/api/torrent/detail');
+    } catch (_error) {
+      return String(url).includes('/api/torrent/detail');
     }
   }
 
@@ -305,28 +835,470 @@
   }
 
   function saveViewedStore(store) {
-    state.viewedStore = pruneViewedStore(store);
+    state.viewedStore = store;
     try {
       pageWindow.localStorage.setItem(CONFIG.viewedStorageKey, JSON.stringify(state.viewedStore));
     } catch (_error) {
-      // Ignore storage quota or private-mode failures; row styling still works for this page session.
+      // Ignore storage quota or private-mode failures.
     }
+    scheduleEnhance();
   }
 
   function markViewed(id) {
     if (!id) return;
     saveViewedStore(markViewedInStore(getViewedStore(), id));
-    scheduleEnhance();
+  }
+
+  function unmarkViewed(id) {
+    if (!id) return;
+    saveViewedStore(unmarkViewedInStore(getViewedStore(), id));
+  }
+
+  function toggleViewed(id) {
+    if (isViewedInStore(getViewedStore(), id)) unmarkViewed(id);
+    else markViewed(id);
+  }
+
+  function readHideViewed() {
+    try {
+      return JSON.parse(pageWindow.localStorage.getItem(CONFIG.prefsStorageKey))?.hideViewed === true;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  function updateHideViewedToggle(browsing, viewedCount) {
+    let button = document.getElementById('mte-hide-viewed-toggle');
+    document.documentElement.classList.toggle('mte-hide-viewed', browsing && state.hideViewed);
+    if (!browsing) {
+      button?.remove();
+      return;
+    }
+    if (!document.body) return;
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.id = 'mte-hide-viewed-toggle';
+      button.addEventListener('click', () => {
+        state.hideViewed = !state.hideViewed;
+        try {
+          pageWindow.localStorage.setItem(CONFIG.prefsStorageKey, JSON.stringify({ hideViewed: state.hideViewed }));
+        } catch (_error) {
+          // Keep the preference in memory when storage is unavailable.
+        }
+        scheduleEnhance();
+      });
+      document.body.appendChild(button);
+    }
+    button.setAttribute('aria-pressed', String(state.hideViewed));
+    const label = `${state.hideViewed ? '显示已看' : '隐藏已看'} (${viewedCount})`;
+    if (button.textContent !== label) button.textContent = label;
+  }
+
+  function purgeLegacyGatewayConfig() {
+    try {
+      pageWindow.localStorage.removeItem(CONFIG.gatewayStorageKey);
+    } catch (_error) {
+      // Page storage may be disabled.
+    }
+  }
+
+  async function loadGatewayConfig() {
+    purgeLegacyGatewayConfig();
+    if (state.gatewayConfig) return state.gatewayConfig;
+    let raw = null;
+    if (gmApi && typeof gmApi.getValue === 'function') {
+      try {
+        raw = await gmApi.getValue(CONFIG.gatewayStorageKey, null);
+      } catch (_error) {
+        raw = null;
+      }
+    }
+    let parsed = {};
+    if (typeof raw === 'string') {
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_error) {
+        parsed = {};
+      }
+    } else if (raw && typeof raw === 'object') {
+      parsed = raw;
+    }
+    let baseUrl = CONFIG.defaultGatewayUrl;
+    try {
+      baseUrl = normalizeGatewayBaseUrl(parsed.baseUrl);
+    } catch (_error) {
+      baseUrl = CONFIG.defaultGatewayUrl;
+    }
+    state.gatewayConfig = {
+      baseUrl,
+      token: String(parsed.token || '').trim(),
+    };
+    return state.gatewayConfig;
+  }
+
+  async function saveGatewayConfig({ baseUrl, token }) {
+    purgeLegacyGatewayConfig();
+    if (typeof gmApi?.setValue !== 'function') throw new Error('扩展存储不可用，无法保存网关配置');
+    const normalized = {
+      baseUrl: normalizeGatewayBaseUrl(baseUrl),
+      token: String(token || '').trim(),
+    };
+    await gmApi.setValue(CONFIG.gatewayStorageKey, JSON.stringify(normalized));
+    state.gatewayConfig = normalized;
+    return normalized;
+  }
+
+  function showToast(message, variant = 'ok') {
+    if (!document.body) return;
+    if (!state.toastEl) {
+      state.toastEl = document.createElement('div');
+      document.body.appendChild(state.toastEl);
+    }
+    state.toastEl.className = `mte-bt-toast ${variant}`;
+    state.toastEl.textContent = message;
+    if (state.toastTimer) pageWindow.clearTimeout(state.toastTimer);
+    state.toastTimer = pageWindow.setTimeout(() => {
+      if (state.toastEl && state.toastEl.parentNode) {
+        state.toastEl.remove();
+      }
+      state.toastEl = null;
+      state.toastTimer = null;
+    }, 4500);
+  }
+
+  function gmRequest(options) {
+    if (gmApi && typeof gmApi.xmlHttpRequest === 'function') {
+      return new Promise((resolve, reject) => {
+        gmApi.xmlHttpRequest({
+          ...options,
+          onload: (resp) => resolve({ status: resp.status, responseText: resp.responseText }),
+          onerror: () => reject(new Error('网络请求失败，请检查 gateway 地址与 @connect 权限')),
+          ontimeout: () => reject(new Error('请求 Personal Cloud 网关超时')),
+        });
+      });
+    }
+    throw new Error('GM.xmlHttpRequest 不可用，无法推送 BT');
+  }
+
+  function closePopover() {
+    if (state.popover && state.popover.parentNode) {
+      state.popover.remove();
+    }
+    state.popover = null;
+    state.activeAnchorBtn = null;
+  }
+
+  function setButtonVisualState(button, btState, textOverride = null) {
+    if (!button) return;
+    button.dataset.mteState = btState;
+    const iconHolder = button.querySelector('.mte-bt-icon-holder');
+    if (iconHolder) {
+      iconHolder.replaceChildren(createBtIconSvg(btState));
+    }
+    const labelHolder = button.querySelector('.mte-bt-label');
+    if (labelHolder) {
+      if (textOverride) {
+        labelHolder.textContent = textOverride;
+      } else if (btState === 'loading') {
+        labelHolder.textContent = '推送中…';
+      } else if (btState === 'success') {
+        labelHolder.textContent = '已发 BT';
+      } else if (btState === 'error') {
+        labelHolder.textContent = '推送失败';
+      } else {
+        labelHolder.textContent = '发到 BT';
+      }
+    }
+  }
+
+  function syncButtonsForTorrent(id, btState, message = '') {
+    for (const btn of document.querySelectorAll(`.mte-bt-btn[data-mte-torrent-id="${id}"]`)) {
+      setButtonVisualState(btn, btState);
+      if (message) btn.title = message;
+    }
+  }
+
+  function openConfigModal(onSaved = null) {
+    closePopover();
+    if (state.modal && state.modal.parentNode) {
+      state.modal.remove();
+    }
+
+    loadGatewayConfig().then((cfg) => {
+      const backdrop = document.createElement('div');
+      backdrop.className = 'mte-bt-modal-backdrop';
+
+      const modal = document.createElement('div');
+      modal.className = 'mte-bt-modal';
+
+      const heading = document.createElement('h3');
+      heading.textContent = '配置 Personal Cloud BT 网关';
+      const desc = document.createElement('p');
+      desc.textContent = '配置保存在当前浏览器扩展本地存储，不会写入公开脚本或网页 Cookie。';
+
+      const urlField = document.createElement('div');
+      urlField.className = 'mte-bt-field';
+      const urlLabel = document.createElement('label');
+      urlLabel.textContent = '网关地址';
+      const urlInput = document.createElement('input');
+      urlInput.type = 'url';
+      urlInput.value = cfg.baseUrl || CONFIG.defaultGatewayUrl;
+      urlInput.placeholder = CONFIG.defaultGatewayUrl;
+      urlField.append(urlLabel, urlInput);
+
+      const tokField = document.createElement('div');
+      tokField.className = 'mte-bt-field';
+      const tokLabel = document.createElement('label');
+      tokLabel.textContent = 'Bearer Token（tampermonkey-mteam）';
+      const tokInput = document.createElement('input');
+      tokInput.type = 'password';
+      tokInput.value = '';
+      tokInput.placeholder = cfg.token
+        ? '已配置 Token（留空保持不变，输入新值可替换）'
+        : '粘贴 actions-gateway 生成的 Bearer Token';
+      tokField.append(tokLabel, tokInput);
+
+      const actions = document.createElement('div');
+      actions.className = 'mte-bt-modal-actions';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'mte-bt-modal-btn';
+      cancelBtn.textContent = '取消';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'mte-bt-modal-btn primary';
+      saveBtn.textContent = '保存';
+      actions.append(cancelBtn, saveBtn);
+
+      const closeModal = () => {
+        backdrop.remove();
+        if (state.modal === backdrop) state.modal = null;
+      };
+
+      cancelBtn.addEventListener('click', closeModal);
+      backdrop.addEventListener('click', (event) => {
+        if (event.target === backdrop) closeModal();
+      });
+      saveBtn.addEventListener('click', async (event) => {
+        if (!event.isTrusted) return;
+        const tokenVal = tokInput.value.trim() || cfg.token;
+        if (!tokenVal) {
+          showToast('请填写 Bearer Token', 'err');
+          tokInput.focus();
+          return;
+        }
+        try {
+          const saved = await saveGatewayConfig({ baseUrl: urlInput.value, token: tokenVal });
+          closeModal();
+          showToast('网关配置已保存', 'ok');
+          if (typeof onSaved === 'function') onSaved(saved);
+        } catch (err) {
+          showToast(err.message || '网关地址格式无效', 'err');
+        }
+      });
+
+      modal.append(heading, desc, urlField, tokField, actions);
+      backdrop.appendChild(modal);
+      document.body.appendChild(backdrop);
+      state.modal = backdrop;
+      tokInput.focus();
+    });
+  }
+
+  async function pushTorrentToBt(torrentId, category) {
+    const cfg = await loadGatewayConfig();
+    if (state.pushedById.get(String(torrentId))?.status === 'loading') return;
+    if (!cfg.token) {
+      openConfigModal(() => {
+        pushTorrentToBt(torrentId, category);
+      });
+      return;
+    }
+
+    state.pushedById.set(torrentId, { status: 'loading', category });
+    syncButtonsForTorrent(torrentId, 'loading', `正在推送到 [${category}]…`);
+
+    try {
+      const req = buildMteamDownloadRequest({
+        baseUrl: cfg.baseUrl,
+        token: cfg.token,
+        torrentId,
+        category,
+      });
+      const resp = await gmRequest({
+        method: 'POST',
+        url: req.url,
+        headers: req.headers,
+        data: req.body,
+        timeout: CONFIG.gatewayTimeoutMs,
+      });
+      const parsed = parseGatewayResponse(resp.status, resp.responseText);
+      if (parsed.ok) {
+        state.pushedById.set(torrentId, { status: 'success', category, message: parsed.message });
+        syncButtonsForTorrent(torrentId, 'success', parsed.message);
+        showToast(parsed.message, 'ok');
+        return;
+      }
+      state.pushedById.set(torrentId, { status: 'error', category, message: parsed.message });
+      syncButtonsForTorrent(torrentId, 'error', parsed.message);
+      showToast(parsed.message, 'err');
+      if (parsed.status === 401) {
+        openConfigModal();
+      }
+    } catch (err) {
+      const msg = err?.message || '推送 BT 失败';
+      state.pushedById.set(torrentId, { status: 'error', category, message: msg });
+      syncButtonsForTorrent(torrentId, 'error', msg);
+      showToast(msg, 'err');
+    }
+  }
+
+  function openCategoryPopover(anchorBtn, torrentId) {
+    if (state.popover && state.activeAnchorBtn === anchorBtn) {
+      closePopover();
+      return;
+    }
+    closePopover();
+
+    const torrent = state.torrentsById.get(String(torrentId));
+    const recommended = suggestBtCategory({
+      categoryId: extractTorrentCategoryId(torrent),
+      pathname: pageWindow.location.pathname,
+    });
+
+    const pop = document.createElement('div');
+    pop.className = 'mte-bt-popover';
+
+    const header = document.createElement('div');
+    header.className = 'mte-bt-popover-header';
+    header.textContent = '选择 qBittorrent 分类';
+    pop.appendChild(header);
+
+    for (const cat of BT_CATEGORIES) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'mte-bt-cat-item';
+      item.dataset.mteCat = cat.id;
+
+      const main = document.createElement('div');
+      main.className = 'mte-bt-cat-main';
+      const title = document.createElement('span');
+      title.className = 'mte-bt-cat-title';
+      title.textContent = `${cat.label} (${cat.id})`;
+      const hint = document.createElement('span');
+      hint.className = 'mte-bt-cat-hint';
+      hint.textContent = cat.hint;
+      main.append(title, hint);
+      item.appendChild(main);
+
+      if (cat.id === recommended) {
+        const badge = document.createElement('span');
+        badge.className = 'mte-bt-cat-badge';
+        badge.textContent = '推荐';
+        item.appendChild(badge);
+      }
+
+      item.addEventListener('click', (event) => {
+        if (!event.isTrusted) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closePopover();
+        pushTorrentToBt(torrentId, cat.id);
+      });
+      pop.appendChild(item);
+    }
+
+    const footer = document.createElement('div');
+    footer.className = 'mte-bt-popover-footer';
+    const cfgBtn = document.createElement('button');
+    cfgBtn.type = 'button';
+    cfgBtn.className = 'mte-bt-cfg-btn';
+    cfgBtn.textContent = '⚙ 配置网关 / Token';
+    cfgBtn.addEventListener('click', (event) => {
+      if (!event.isTrusted) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openConfigModal();
+    });
+    footer.appendChild(cfgBtn);
+    pop.appendChild(footer);
+
+    document.body.appendChild(pop);
+    const rect = anchorBtn.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const left = clamp(rect.right - popRect.width, 8, Math.max(8, pageWindow.innerWidth - popRect.width - 8));
+    const preferTop = rect.bottom + 6 + popRect.height <= pageWindow.innerHeight - 8 ? rect.bottom + 6 : rect.top - popRect.height - 6;
+    const top = clamp(preferTop, 8, Math.max(8, pageWindow.innerHeight - popRect.height - 8));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+
+    state.popover = pop;
+    state.activeAnchorBtn = anchorBtn;
+  }
+
+  function createBtButton(torrentId, variant = 'row') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.mteTorrentId = String(torrentId);
+    const saved = state.pushedById.get(String(torrentId));
+    const initialState = saved ? saved.status : 'idle';
+
+    const iconHolder = document.createElement('span');
+    iconHolder.className = 'ant-btn-icon mte-bt-icon-holder';
+    iconHolder.appendChild(createBtIconSvg(initialState));
+
+    if (variant === 'detail') {
+      btn.className = 'ant-btn ant-btn-default ant-btn-color-default ant-btn-variant-outlined mte-bt-btn mte-bt-btn-detail';
+      const label = document.createElement('span');
+      label.className = 'mte-bt-label';
+      btn.append(iconHolder, label);
+    } else {
+      btn.className = 'ant-btn ant-btn-text ant-btn-color-default ant-btn-variant-text ant-btn-sm ant-btn-icon-only mte-bt-btn mte-bt-btn-row';
+      btn.appendChild(iconHolder);
+    }
+
+    setButtonVisualState(btn, initialState);
+    btn.title = (saved && saved.message) || '发送到 Personal Cloud BT（点击选分类）';
+
+    btn.addEventListener('click', (event) => {
+      if (!event.isTrusted) return;
+      event.preventDefault();
+      event.stopPropagation();
+      openCategoryPopover(btn, String(torrentId));
+    });
+    return btn;
+  }
+
+  function cacheTorrent(item) {
+    const id = String(item.id);
+    const cache = state.torrentsById;
+    cache.delete(id);
+    cache.set(id, item);
+    if (cache.size > CONFIG.maxCachedTorrents) cache.delete(cache.keys().next().value);
   }
 
   function handleSearchPayload(payload) {
     const items = extractSearchItems(payload);
     if (!items.length) return;
 
-    for (const item of items) {
-      state.torrentsById.set(String(item.id), item);
-    }
+    for (const item of items) cacheTorrent(item);
     scheduleEnhance();
+  }
+
+  function handleDetailPayload(payload) {
+    const item = extractDetailItem(payload);
+    if (!item) return;
+    cacheTorrent(item);
+    scheduleEnhance();
+  }
+
+  function handleTorrentApiPayload(url, payload) {
+    if (isSearchApiUrl(url)) {
+      handleSearchPayload(payload);
+    } else if (isDetailApiUrl(url)) {
+      handleDetailPayload(payload);
+    }
   }
 
   function installFetchHook() {
@@ -337,11 +1309,11 @@
       const requestUrl = typeof input === 'string' ? input : input && input.url;
       return nativeFetch.call(this, input, init).then((response) => {
         const responseUrl = response && response.url ? response.url : requestUrl;
-        if (response && isSearchApiUrl(responseUrl)) {
+        if (response && (isSearchApiUrl(responseUrl) || isDetailApiUrl(responseUrl))) {
           response
             .clone()
             .json()
-            .then(handleSearchPayload)
+            .then((payload) => handleTorrentApiPayload(responseUrl, payload))
             .catch(() => {});
         }
         return response;
@@ -370,14 +1342,14 @@
         'loadend',
         () => {
           const url = this.responseURL || this.__mteRequestUrl;
-          if (!isSearchApiUrl(url)) return;
+          if (!isSearchApiUrl(url) && !isDetailApiUrl(url)) return;
 
           try {
             const responseType = this.responseType || 'text';
             if (responseType === 'json') {
-              handleSearchPayload(this.response);
+              handleTorrentApiPayload(url, this.response);
             } else if (responseType === 'text' || responseType === '') {
-              handleSearchPayload(JSON.parse(this.responseText));
+              handleTorrentApiPayload(url, JSON.parse(this.responseText));
             }
           } catch (_error) {
             // Non-JSON or unavailable response bodies are ignored.
@@ -398,11 +1370,16 @@
   }
 
   function installStyles() {
-    if (document.getElementById('mte-torrent-enhancer-style')) return;
-    const style = document.createElement('style');
-    style.id = 'mte-torrent-enhancer-style';
-    style.textContent = getStyleText();
-    (document.head || document.documentElement).appendChild(style);
+    let style = document.getElementById('mte-torrent-enhancer-style');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'mte-torrent-enhancer-style';
+      (document.head || document.documentElement).appendChild(style);
+    }
+    const text = getStyleText();
+    if (style.textContent !== text) {
+      style.textContent = text;
+    }
   }
 
   function parseRowFallback(row, id) {
@@ -422,15 +1399,11 @@
     return state.torrentsById.get(String(id)) || parseRowFallback(row, id);
   }
 
-  function isAdultBrowsePage() {
-    return pageWindow.location.pathname === '/browse/adult';
-  }
-
   function removeHotBadge(row) {
     row.querySelectorAll('.mte-hot-badge').forEach((badge) => badge.remove());
   }
 
-  function enhanceRow(row, id) {
+  function enhanceRowHotAndViewed(row, id) {
     const torrent = getTorrentForRow(id, row);
     const viewed = isViewedInStore(getViewedStore(), id);
     const visualState = computeRowVisualState(torrent, viewed);
@@ -456,20 +1429,82 @@
       row.removeAttribute('title');
     }
     removeHotBadge(row);
+    return viewed;
+  }
+
+  function injectRowBtButton(row, id) {
+    const cells = Array.from(row.cells || []);
+    const opsCell = cells[cells.length - 1];
+    if (!opsCell) return;
+
+    opsCell.classList.add('mte-ops-cell');
+    const existing = opsCell.querySelector('.mte-bt-btn-row');
+    if (existing) {
+      if (existing.dataset.mteTorrentId === String(id)) return;
+      existing.remove();
+    }
+
+    const dlBtn = Array.from(opsCell.querySelectorAll('button:not(.mte-bt-btn)')).find(
+      (btn) => btn.querySelector('svg[viewBox="0 0 16 16"]') || !btn.querySelector('[aria-label="star"]'),
+    );
+    const anchor = dlBtn || opsCell.querySelector('button:not(.mte-bt-btn)');
+    if (!anchor) return;
+
+    anchor.classList.add('mte-bt-dl-anchor');
+    const btBtn = createBtButton(id, 'row');
+    anchor.insertAdjacentElement('afterend', btBtn);
+  }
+
+  function injectDetailBtButton() {
+    const torrentId = getTorrentIdFromUrl(pageWindow.location.href);
+    if (!torrentId) return;
+
+    const existing = document.querySelector('.mte-bt-btn-detail');
+    if (existing) {
+      if (existing.dataset.mteTorrentId === String(torrentId)) return;
+      const oldWrapper = existing.closest('.mte-bt-detail-item');
+      if (oldWrapper) oldWrapper.remove();
+      else existing.remove();
+    }
+
+    const primaryButtons = Array.from(document.querySelectorAll('.ant-space button.ant-btn-primary'));
+    const dlBtn = primaryButtons.find((btn) => {
+      const svgPath = btn.querySelector('svg path');
+      const d = svgPath ? svgPath.getAttribute('d') || '' : '';
+      return d.startsWith('M8 11.575') || /下載|下载|Download/i.test(btn.textContent || '');
+    });
+    if (!dlBtn) return;
+
+    const spaceItem = dlBtn.closest('.ant-space-item');
+    if (!spaceItem) return;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'ant-space-item mte-bt-detail-item';
+    wrapper.appendChild(createBtButton(torrentId, 'detail'));
+    spaceItem.insertAdjacentElement('afterend', wrapper);
   }
 
   function enhanceAllRows() {
     state.enhanceScheduled = false;
     installStyles();
-    if (!isAdultBrowsePage()) return;
 
-    const rows = new Set();
-    for (const link of document.querySelectorAll('table a[href*="/detail/"]')) {
-      const id = getTorrentIdFromUrl(link.getAttribute('href') || link.href);
-      const row = link.closest('tr');
-      if (!id || !row || rows.has(row) || !row.cells || row.cells.length < 6) continue;
-      rows.add(row);
-      enhanceRow(row, id);
+    const browsing = isBrowsePage();
+    let viewedCount = 0;
+    if (browsing) {
+      const rows = new Set();
+      for (const link of document.querySelectorAll('table a[href*="/detail/"]')) {
+        const id = getTorrentIdFromUrl(link.getAttribute('href') || link.href);
+        const row = link.closest('tr');
+        if (!id || !row || rows.has(row) || !row.cells || row.cells.length < 6) continue;
+        rows.add(row);
+        if (enhanceRowHotAndViewed(row, id)) viewedCount++;
+        injectRowBtButton(row, id);
+      }
+    }
+    updateHideViewedToggle(browsing, viewedCount);
+
+    if (getTorrentIdFromUrl(pageWindow.location.href)) {
+      injectDetailBtButton();
     }
   }
 
@@ -488,11 +1523,24 @@
 
   function installActivationTracking() {
     const track = (event) => {
+      if (event.type === 'auxclick' && event.button !== 1) return;
       if (event.type === 'keydown' && event.key !== 'Enter') return;
       const target = event.target;
-      const link = target && target.closest ? target.closest('a[href*="/detail/"]') : null;
+      if (!target?.closest) return;
+      const toggle = event.type === 'click' && event.altKey && event.button === 0 && isBrowsePage();
+      const selector = 'a[href*="/detail/"]';
+      let link = target.closest(selector);
+      if (!link && toggle) link = target.closest('tr')?.querySelector(selector);
       if (!link) return;
-      markViewed(getTorrentIdFromUrl(link.getAttribute('href') || link.href));
+      const id = getTorrentIdFromUrl(link.getAttribute('href') || link.href);
+      if (!id) return;
+      if (toggle) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleViewed(id);
+        return;
+      }
+      markViewed(id);
     };
 
     document.addEventListener('click', track, true);
@@ -500,8 +1548,24 @@
     document.addEventListener('keydown', track, true);
   }
 
+  function installPopoverDismiss() {
+    document.addEventListener('click', (event) => {
+      if (!state.popover) return;
+      const target = event.target;
+      if (state.popover.contains(target) || (state.activeAnchorBtn && state.activeAnchorBtn.contains(target))) {
+        return;
+      }
+      closePopover();
+    });
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closePopover();
+    });
+  }
+
   function installRouteTracking() {
     const notify = () => {
+      closePopover();
       pageWindow.setTimeout(() => {
         const routeUpdate = getRouteUpdate(pageWindow.location.href);
         if (routeUpdate.viewedId) markViewed(routeUpdate.viewedId);
@@ -528,9 +1592,13 @@
 
   function installStorageTracking() {
     pageWindow.addEventListener('storage', (event) => {
-      if (event.key !== CONFIG.viewedStorageKey) return;
-      state.viewedStore = null;
-      scheduleEnhance();
+      if (event.key === CONFIG.viewedStorageKey) {
+        state.viewedStore = null;
+        scheduleEnhance();
+      } else if (event.key === CONFIG.prefsStorageKey) {
+        state.hideViewed = readHideViewed();
+        scheduleEnhance();
+      }
     });
   }
 
@@ -545,11 +1613,23 @@
     scheduleEnhance();
   }
 
+  function registerMenuCommands() {
+    if (gmApi && typeof gmApi.registerMenuCommand === 'function') {
+      gmApi.registerMenuCommand('配置 Personal Cloud BT 网关', () => {
+        openConfigModal();
+      });
+    }
+  }
+
   function initDomFeatures() {
+    state.hideViewed = readHideViewed();
     installStyles();
     installActivationTracking();
+    installPopoverDismiss();
     installObserver();
     markCurrentDetailUrl();
+    registerMenuCommands();
+    loadGatewayConfig().catch(() => {});
   }
 
   installNetworkHooks();

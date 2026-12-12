@@ -16,7 +16,7 @@ function getMxgaDock(position, viewport, control) {
   };
 }
 
-function createMxgaUi(global, callbacks, initialPosition) {
+function createMxgaUi(global, callbacks, initialPosition, version) {
   const document = global.document;
   const host = document.createElement('div');
   host.id = 'mxga-userscript-root';
@@ -66,8 +66,9 @@ function createMxgaUi(global, callbacks, initialPosition) {
         <div class="notice" role="status" aria-live="polite" hidden></div>
         <section id="mxga-keywords" role="tabpanel" aria-labelledby="mxga-tab-keywords" data-page="keywords">
           <div class="section-heading"><h3>关键词屏蔽</h3><span class="count" data-role="keyword-count"></span></div>
-          <p class="help">每行一个词或短语。仅匹配推文正文，忽略大小写与连续空白；清空并保存即可停用。</p>
+          <p class="help">每行一个词或短语（每条不超过 240 字）。默认仅匹配推文正文，忽略大小写与连续空白；清空并保存即可停用。</p>
           <textarea class="keyword-editor" data-role="blocked-keywords" aria-label="关键词屏蔽列表" placeholder="每行一个关键词或完整短语" spellcheck="false"></textarea>
+          <label class="enabled"><input type="checkbox" data-role="include-quoted-tweets">同时匹配引用推文正文</label>
           <div class="actions"><span class="save-state" role="status" data-role="save-state">已保存</span><button class="button primary" data-action="save-keywords">保存并应用</button></div>
           <p class="help">也可以在推文中划选文字，点击“屏蔽”直接添加。</p>
         </section>
@@ -89,7 +90,7 @@ function createMxgaUi(global, callbacks, initialPosition) {
           <div class="settings-row"><h3>视频下载</h3><p class="help">默认打开 cobalt 网页，也可连接自建 API 自动解析并下载。</p><button class="button" data-action="configure-cobalt">视频下载设置</button></div>
           <div class="settings-row"><h3>浮窗位置</h3><p class="help">拖动 MXGA 按钮，松手后吸附到左右边缘。</p><button class="button" data-action="reset-position">重置位置</button></div>
           <p class="privacy">启用过滤只影响页面隐藏；分享图和下载始终可用。同步不包含浏览页面或命中结果；同步内容仅凭同步密钥读取和修改。</p>
-          <div class="links"><span>MXGA 0.7.4</span><button class="link-button" data-action="open-source">源码 ↗</button><button class="link-button" data-action="open-upstream">原始项目 ↗</button></div>
+          <div class="links"><span data-role="version"></span><button class="link-button" data-action="open-source">源码 ↗</button><button class="link-button" data-action="open-upstream">原始项目 ↗</button></div>
         </section>
       </div>
     </section>
@@ -97,11 +98,13 @@ function createMxgaUi(global, callbacks, initialPosition) {
     <section class="selection-toolbar" role="toolbar" aria-label="选中文本操作" hidden><button class="button" data-action="block-selection">屏蔽</button></section>
     <div class="toast" hidden role="status" aria-live="polite"><span></span><button data-action="undo">撤销</button></div>`;
   const role = (name) => root.querySelector(`[data-role="${name}"]`);
+  role('version').textContent = 'MXGA ' + version;
   const action = (name) => root.querySelector(`[data-action="${name}"]`);
   const elements = {
     control: root.querySelector('.control'), panel: root.querySelector('.panel'),
     backdrop: root.querySelector('.backdrop'), notice: root.querySelector('.notice'),
     enabled: role('enabled'), blockedKeywords: role('blocked-keywords'),
+    includeQuotedTweets: role('include-quoted-tweets'),
     filterSyncToken: role('filter-sync-token'), avatarBlock: role('avatar-block'),
     selectionToolbar: root.querySelector('.selection-toolbar'), toast: root.querySelector('.toast'),
   };
@@ -264,6 +267,7 @@ function createMxgaUi(global, callbacks, initialPosition) {
   function render(next) {
     view = next;
     elements.enabled.checked = view.settings.enabled;
+    elements.includeQuotedTweets.checked = view.settings.includeQuotedTweets;
     root.querySelector('.dot').classList.toggle('paused', !view.settings.enabled);
     elements.control.setAttribute('aria-label', 'MXGA · ' + (view.settings.enabled ? '过滤已开启' : '过滤已暂停'));
     role('keyword-count').textContent = view.settings.blockedKeywords.length + ' 条';
@@ -352,6 +356,7 @@ function createMxgaUi(global, callbacks, initialPosition) {
     else if (name === 'open-upstream') callbacks.onOpenUrl('https://github.com/foru17/make-x-great-again');
   });
   elements.enabled.addEventListener('change', () => callbacks.onEnabledChange(elements.enabled.checked));
+  elements.includeQuotedTweets.addEventListener('change', () => callbacks.onIncludeQuotedTweetsChange(elements.includeQuotedTweets.checked));
   placeControl();
   return { host, render, mountAvatarTrigger, hideAvatarBlock, showSelectionToolbar, hideSelectionToolbar, showUndo };
 }

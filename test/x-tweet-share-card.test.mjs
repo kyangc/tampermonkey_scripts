@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const core = require('../scripts/make-x-great-again.user.js');
@@ -193,6 +195,30 @@ test('draws accented tweet text in X blue while preserving inline positions', ()
     { text: ' #话题', x: 110, y: 80, color: '#1d9bf0' },
   ]);
   assert.equal(endX, 150);
+});
+
+test('share cards default to light and keep a white QR backing and dark modules in dark mode', () => {
+  const light = core.getCardTheme();
+  assert.deepEqual(core.getCardTheme('light'), light);
+  assert.deepEqual(core.getCardTheme('unknown'), light);
+  assert.equal(light.cardBg, '#ffffff');
+  assert.equal(light.primaryText, '#0f1419');
+  assert.equal(light.secondaryText, '#536471');
+  assert.equal(light.qrBg, null);
+  const dark = core.getCardTheme('dark');
+  assert.deepEqual(dark, {
+    outerBg: '#0f1419', cardBg: '#15202b', cardBorder: '#38444d',
+    primaryText: '#f7f9f9', secondaryText: '#8b98a5', divider: '#2f3336', accent: '#1d9bf0',
+    nestedBg: '#192734', mediaBorder: '#38444d', mediaBg: '#22303c', placeholderBg: '#22303c',
+    qrBg: '#ffffff', qrModules: '#0f1419',
+  });
+  assert.equal(core.getMediaRenderConfig(2, dark).borderColor, dark.mediaBorder);
+  const colors = [];
+  core.drawTweetTextRuns({
+    fillText() { colors.push(this.fillStyle); },
+    measureText: () => ({ width: 20 }),
+  }, [{ text: 'hello' }, { text: '@alice', kind: 'accent' }], 0, 0, dark);
+  assert.deepEqual(colors, ['#f7f9f9', '#1d9bf0']);
 });
 
 test('lays out one to four tweet images as a balanced card grid', () => {
@@ -820,7 +846,8 @@ test('uses flat solid backgrounds outside the share card', () => {
   assert.doesNotMatch(scriptText, /createLinearGradient\(0,\s*0,\s*layout\.canvasWidth/);
   assert.doesNotMatch(scriptText, /\.preview-shell\{[^}]*background:linear-gradient/s);
   assert.doesNotMatch(scriptText, /globalAlpha\s*=\s*0\.55/);
-  assert.match(scriptText, /context\.fillStyle\s*=\s*'#f4f7fb';/);
+  assert.equal(core.getCardTheme().outerBg, '#f4f7fb');
+  assert.match(scriptText, /context\.fillStyle\s*=\s*theme\.outerBg;/);
   assert.match(scriptText, /\.preview-shell\{[^}]*background:#f4f7fb/s);
 });
 
@@ -869,6 +896,77 @@ test('hides the loading layer after the generated preview becomes ready', () => 
   assert.match(scriptText, /\.loading\[hidden\]\{display:none\}/);
 });
 
+test('the theme switch persists and ignores late PNG results from the previous theme', async () => {
+  const controls = {};
+  const exports = [];
+  const storage = new Map();
+  const article = makeReplyArticle({ name: 'Alice', handle: 'alice', text: 'Hello', statusId: '123' });
+  article.matches = () => true;
+  article.isConnected = true;
+  class Element {
+    style = {};
+    addEventListener(name, listener) { this[name] = listener; }
+    setAttribute(name, value) { this[name] = value; }
+    removeAttribute() {}
+    remove() {}
+    append() {}
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    attachShadow() {
+      return { querySelector: (selector) => controls[selector] ||= new Element() };
+    }
+  }
+  const reference = {
+    cloneNode: () => new Element(),
+    parentNode: { insertBefore(action) { controls.action = action; } },
+  };
+  const menu = { querySelector: (selector) => selector.includes('copyLink') ? reference : null };
+  const document = Object.assign(new Element(), {
+    body: new Element(), head: new Element(),
+    querySelectorAll: () => [menu],
+    createTreeWalker: () => ({ nextNode: () => null }),
+    dispatchEvent() {}, removeEventListener() {},
+    createElement(tag) {
+      if (tag !== 'canvas') return new Element();
+      const fills = [];
+      const context = new Proxy({
+        measureText: () => ({ width: 20 }),
+        createLinearGradient: () => ({ addColorStop() {} }),
+        fill() { fills.push(this.fillStyle); },
+        fillRect() { fills.push(this.fillStyle); },
+      }, { get: (target, key) => target[key] ?? (() => {}) });
+      return { getContext: () => context, toBlob: (finish) => exports.push({ fills, finish }) };
+    },
+  });
+  runInNewContext(scriptText, {
+    document, Element, AbortController, KeyboardEvent: class {}, MutationObserver: class { observe() {} },
+    module: { exports: {} }, requestAnimationFrame: (fn) => fn(), setTimeout() {},
+    URL: class extends URL { static createObjectURL(blob) { return blob; } static revokeObjectURL() {} },
+    localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+  });
+  const share = { getAttribute: () => 'share', closest: () => article };
+  document.click({ target: Object.assign(new Element(), { closest: () => share }) });
+  const open = () => controls.action.click({ preventDefault() {}, stopPropagation() {} });
+  open();
+  await flush();
+  assert.equal(exports[0].fills[0], '#f4f7fb');
+  controls['.theme'].click();
+  await flush();
+  assert.equal(storage.get('mxga:share-card-theme:v1'), 'dark');
+  assert.equal(exports[1].fills[0], '#0f1419');
+  assert.equal(exports[1].fills[1], '#15202b');
+  assert.ok(exports[1].fills.includes('#ffffff'));
+  assert.equal(exports[1].fills.at(-1), '#0f1419');
+  exports[1].finish('dark.png');
+  exports[0].finish('stale.png');
+  await flush();
+  assert.equal(controls['.preview'].src, 'dark.png');
+  controls['.close'].click();
+  open();
+  await flush();
+  assert.equal(exports[2].fills[0], '#0f1419');
+});
+
 test('MXGA claims one share-card runtime per page', () => {
   assert.match(scriptText, /hasAttribute\('data-tsc-runtime-mounted'\)/);
   assert.match(scriptText, /setAttribute\('data-tsc-runtime-mounted', ''\)/);
@@ -900,6 +998,16 @@ test('includes the immediate connected parent when sharing the focused reply per
   // An ordinary preceding tweet without X's conversation connector is not a parent.
   avatar.nextElementSibling = null;
   assert.equal(core.extractTweetData(reply, options).context, null);
+  avatar.nextElementSibling = { matches: () => false };
+  assert.equal(core.extractTweetData(reply, options).context, null);
+  for (const [width, height] of [[0, 0], [0, 30], [2, 15], [5, 32]]) {
+    avatar.nextElementSibling.getBoundingClientRect = () => ({ width, height });
+    assert.equal(core.extractTweetData(reply, options).context, null);
+  }
+  for (const width of [1, 2, 4]) {
+    avatar.nextElementSibling.getBoundingClientRect = () => ({ width, height: 16 });
+    assert.equal(core.extractTweetData(reply, options).context?.tweet.handle, '@moonflyingoverc');
+  }
   avatar.nextElementSibling = line;
   // A missing/deleted parent or collapsed thread gap must not be jumped over.
   replyCell.previousElementSibling = { querySelector: () => null };

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const core = require('../scripts/make-x-great-again.user.js');
@@ -16,6 +18,309 @@ function metadataValues(key) {
   return [...scriptText.matchAll(new RegExp(`^//\\s+@${escapedKey}\\s+(.+)$`, 'gm'))]
     .map((match) => match[1].trim());
 }
+
+const keys = core.STORAGE_KEYS;
+const token = 'write-token-long-enough-for-tests';
+
+function sharedStorage() {
+  const store = { [keys.filterSync]: { token, deviceId: 'device-local' } };
+  const requests = [];
+  const writes = [];
+  const gm = {
+    info: { script: { version: '9.8.7' } },
+    async getValue(key, fallback) {
+      if (key === gm.failedKey) throw new Error('read denied');
+      return structuredClone(store[key] ?? fallback);
+    },
+    async setValue(key, value) {
+      writes.push(key);
+      if (key === gm.failedWriteKey) throw new Error('write denied');
+      store[key] = structuredClone(value);
+    },
+    async xmlHttpRequest(request) {
+      requests.push(request);
+      return { status: 200, responseText: JSON.stringify({ revision: 1 }) };
+    },
+  };
+  return { gm, requests, store, writes };
+}
+
+class FakeElement {}
+
+async function openTab(gm, items = []) {
+  const tab = { events: {} };
+  runInNewContext(mxgaSourceText, {
+    ...core, GM: gm, crypto, URL, TextEncoder,
+    Element: FakeElement, HTMLElement: FakeElement,
+    document: {
+      documentElement: { hasAttribute: () => false, setAttribute() {} },
+      addEventListener(name, callback) { tab.events[name] = callback; },
+      querySelectorAll: () => items,
+      visibilityState: 'visible',
+    },
+    MutationObserver: class { observe() {} },
+    addEventListener() {}, clearTimeout() {}, setTimeout() {},
+    setInterval(callback) { tab.tick = callback; },
+    createMxgaVideoSource() {},
+    createMxgaUi(_global, callbacks, position, version) {
+      Object.assign(tab, { callbacks, position, version });
+      return { render(view) { tab.view = view; }, showUndo() {} };
+    },
+  });
+  await flush();
+  assert.ok(tab.view);
+  return tab;
+}
+
+test('scanner and manual hiding recognize UserName and honor the stored quote preference', async () => {
+  const { gm, store } = sharedStorage();
+  delete store[keys.filterSync];
+  store[keys.settings] = { blockedKeywords: ['quoted phrase'], includeQuotedTweets: true };
+  const name = Object.assign(new FakeElement(), {
+    querySelectorAll: () => [{ getAttribute: () => '/alice' }],
+  });
+  const item = Object.assign(new FakeElement(), {
+    isConnected: true, closest: () => null, dataset: {},
+    style: { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty() {} },
+    querySelector: (selector) => selector.includes('"UserName"') ? name : null,
+    querySelectorAll: (selector) => selector.includes('tweetText')
+      ? [{ textContent: 'main' }, { textContent: 'QUOTED phrase' }] : [],
+  });
+  const tab = await openTab(gm, [item]);
+  assert.equal(item.dataset.mxgaUserscriptHandle, 'alice');
+  item.dataset = {};
+  await tab.callbacks.onHide('alice');
+  assert.equal(item.dataset.mxgaUserscriptHandle, 'alice');
+});
+
+test('a replaced token aborts stale sync and a missing device ID keeps the local ID', async () => {
+  const { gm, store, requests, writes } = sharedStorage();
+  const tab = await openTab(gm);
+  store[keys.filterSync] = { token: 'another-token-long-enough-for-tests' };
+  writes.length = 0;
+  tab.callbacks.onFilterSync();
+  await flush();
+  assert.equal(tab.view.filterSync.token, store[keys.filterSync].token);
+  assert.equal(tab.view.filterSync.deviceId, 'device-local');
+  assert.deepEqual(writes, []);
+  assert.equal(requests.length, 1);
+});
+
+test('stale tabs preserve newer keywords, preferences and account edits', async () => {
+  const { gm, store, requests } = sharedStorage();
+  const a = await openTab(gm);
+  const b = await openTab(gm);
+  await a.callbacks.onBlockedKeywordsChange('alpha');
+  assert.equal(b.view.settings.blockedKeywords.length, 0);
+  await b.callbacks.onIncludeQuotedTweetsChange(true);
+  assert.deepEqual(store[keys.settings].blockedKeywords, ['alpha']);
+  b.callbacks.onFilterSync();
+  await flush();
+  assert.equal(JSON.parse(requests.at(-1).data).document.items['keyword:alpha'].deleted, false);
+
+  await b.callbacks.onBlockKeyword('beta');
+  await a.callbacks.onBlockKeyword('gamma');
+  b.callbacks.onEnabledChange(false);
+  await flush();
+  assert.deepEqual(store[keys.settings], {
+    enabled: false, includeQuotedTweets: true, blockedKeywords: ['alpha', 'beta', 'gamma'],
+  });
+  await a.callbacks.onHide('foo');
+  await b.callbacks.onHide('bar');
+  assert.deepEqual(store[keys.hidden].map(({ handle }) => handle).sort(), ['bar', 'foo']);
+  a.callbacks.onRestore('foo');
+  await flush();
+  assert.deepEqual(store[keys.hidden].map(({ handle }) => handle), ['bar']);
+  await b.callbacks.onHide('baz');
+  assert.deepEqual(store[keys.hidden].map(({ handle }) => handle).sort(), ['bar', 'baz']);
+});
+
+test('edits stop safely when fresh settings or hidden records cannot be read', async () => {
+  for (const [key, edit] of [
+    [keys.settings, (ui) => ui.onBlockKeyword('alpha')],
+    [keys.settings, (ui) => ui.onIncludeQuotedTweetsChange(true)],
+    [keys.hidden, (ui) => ui.onHide('foo')],
+    [keys.hidden, (ui) => ui.onRestore('foo')],
+  ]) {
+    const { gm, store, writes } = sharedStorage();
+    store[keys.hidden] = [{ handle: 'foo', hiddenAt: 123 }];
+    const tab = await openTab(gm);
+    writes.length = 0;
+    gm.failedKey = key;
+    await edit(tab.callbacks);
+    await flush();
+    assert.match(tab.view.error, /暂停同步.*read denied/);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test('a partial rule write never commits the downloaded revision or deletes rules on retry', async () => {
+  for (const failedKey of [keys.settings, keys.hidden]) {
+    const { gm, store, writes, requests } = sharedStorage();
+    const original = { ...store[keys.filterSync], revision: 2, document: { schema: 1, items: {} } };
+    store[keys.filterSync] = structuredClone(original);
+    const document = core.reconcileFilterDocument(null, {
+      blockedKeywords: ['remote'], hiddenRecords: [{ handle: 'remote_bot', hiddenAt: 123 }],
+    }, { deviceId: 'device-remote' });
+    gm.xmlHttpRequest = async (request) => {
+      requests.push(request);
+      return { status: 200, responseText: JSON.stringify({ document, revision: 3 }) };
+    };
+    gm.failedWriteKey = failedKey;
+    const tab = await openTab(gm);
+    assert.match(tab.view.filterSync.error, /write denied/);
+    assert.equal(tab.view.filterSync.revision, 2);
+    assert.deepEqual(structuredClone(tab.view.filterSync.document), original.document);
+    assert.deepEqual(store[keys.filterSync], original);
+    assert.ok(!writes.includes(keys.filterSync));
+
+    gm.failedWriteKey = null;
+    tab.callbacks.onFilterSync();
+    await flush();
+    assert.equal(store[keys.filterSync].revision, 3);
+    assert.deepEqual(store[keys.settings].blockedKeywords, ['remote']);
+    assert.equal(store[keys.hidden][0].handle, 'remote_bot');
+    for (const request of requests.filter(({ method }) => method === 'POST')) {
+      assert.ok(Object.values(JSON.parse(request.data).document.items).every((item) => !item.deleted));
+    }
+  }
+});
+
+test('legacy oversized keywords stay local and pause sync until the editor fixes them', async () => {
+  const { gm, store, requests, writes } = sharedStorage();
+  const blockedKeywords = ['x'.repeat(241), 'valid'];
+  store[keys.settings] = { blockedKeywords };
+  const tab = await openTab(gm);
+  assert.deepEqual([...tab.view.settings.blockedKeywords], blockedKeywords);
+  assert.equal(tab.view.filterSync.error, '存在超过 240 字符的旧关键词，请缩短或删除后再同步。');
+  tab.callbacks.onFilterSync();
+  await tab.callbacks.onHide('foo');
+  await flush();
+  assert.deepEqual(store[keys.settings].blockedKeywords, blockedKeywords);
+  assert.ok(!writes.includes(keys.filterSync));
+  assert.deepEqual(requests, []);
+  assert.equal(await tab.callbacks.onBlockedKeywordsChange('short\nvalid'), true);
+  tab.callbacks.onFilterSync();
+  await flush();
+  assert.equal(tab.view.filterSync.error, '');
+  assert.deepEqual(store[keys.settings].blockedKeywords, ['short', 'valid']);
+  assert.equal(requests.at(-1).method, 'POST');
+
+  // A different tab can restore legacy settings while this one is still open.
+  store[keys.settings] = { blockedKeywords };
+  requests.length = 0;
+  writes.length = 0;
+  tab.callbacks.onFilterSync();
+  await flush();
+  assert.match(tab.view.filterSync.error, /请缩短或删除后再同步/);
+  assert.deepEqual([...tab.view.settings.blockedKeywords], blockedKeywords);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(requests, []);
+});
+
+test('a stale tab cannot reconnect or send local cobalt settings after another tab disconnects', async () => {
+  for (const trigger of ['visibility', 'manual', 'edit']) {
+    const { gm, requests, store, writes } = sharedStorage();
+    const a = await openTab(gm);
+    const b = await openTab(gm);
+    assert.equal(b.view.filterSync.token, token);
+    assert.equal(requests.length, 2);
+    a.callbacks.onFilterSyncTokenChange('');
+    await flush();
+    await gm.setValue('mxga:cobalt:v1', { endpoint: 'https://local.example/', apiKey: 'local-only' });
+    a.events['mxga-cobalt-config-saved']();
+    await flush();
+    assert.equal(store['mxga:cobalt-sync:v2'].dirty, true);
+    writes.length = 0;
+    if (trigger === 'visibility') b.events.visibilitychange();
+    if (trigger === 'manual') b.callbacks.onFilterSync();
+    if (trigger === 'edit') await b.callbacks.onBlockedKeywordsChange('local');
+    await flush();
+    assert.equal(b.view.filterSync.token, '');
+    assert.equal(store[keys.filterSync].token, '');
+    assert.ok(!writes.includes(keys.filterSync));
+    assert.equal(requests.length, 2);
+    assert.equal(store['mxga:cobalt-sync:v2'].dirty, true);
+  }
+});
+
+test('sync merges another tab’s rules and discards a POST result after disconnect', async () => {
+  const { gm, store, requests } = sharedStorage();
+  const a = await openTab(gm);
+  const b = await openTab(gm);
+  await a.callbacks.onBlockedKeywordsChange('new rule');
+  const pending = Promise.withResolvers();
+  const request = gm.xmlHttpRequest;
+  gm.xmlHttpRequest = async (options) => {
+    const response = await request(options);
+    return options.method === 'POST' ? pending.promise : response;
+  };
+  b.callbacks.onFilterSync();
+  await flush();
+  const sent = JSON.parse(requests.at(-1).data).document;
+  assert.equal(sent.items['keyword:new rule'].deleted, false);
+  a.callbacks.onFilterSyncTokenChange('');
+  await flush();
+  const disconnected = structuredClone(store);
+  pending.resolve({ status: 200, responseText: '{"revision":42}' });
+  await flush();
+  assert.deepEqual(store, disconnected);
+  assert.equal(b.view.filterSync.token, '');
+  assert.equal(b.view.filterSync.revision, 0);
+});
+
+test('failed critical reads suspend sync without tombstones until a complete reload succeeds', async () => {
+  const { gm, store, requests, writes } = sharedStorage();
+  store[keys.settings] = { blockedKeywords: ['keep'] };
+  store[keys.hidden] = [{ handle: 'bot', hiddenAt: 123 }];
+  store[keys.filterSync].document = core.reconcileFilterDocument(null, {
+    ...store[keys.settings], hiddenRecords: store[keys.hidden],
+  }, { deviceId: 'device-local' });
+  const original = structuredClone(store);
+  gm.failedKey = keys.settings;
+  const tab = await openTab(gm);
+  assert.match(tab.view.error, /read denied/);
+  for (const key of [keys.hidden, keys.filterSync]) {
+    gm.failedKey = key;
+    tab.events.visibilitychange();
+    await flush();
+    tab.callbacks.onFilterSync();
+    await flush();
+    assert.match(tab.view.filterSync.error, /暂停同步/);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(store, original);
+  }
+  gm.failedKey = keys.position;
+  tab.tick();
+  await flush();
+  assert.equal(tab.view.error, null);
+  assert.equal(requests.at(-1).method, 'POST');
+  assert.deepEqual(JSON.parse(requests.at(-1).data).document, original[keys.filterSync].document);
+  gm.failedKey = keys.hidden;
+  tab.events.visibilitychange();
+  await flush();
+  assert.match(tab.view.error, /read denied/);
+  assert.equal(requests.length, 2);
+});
+
+test('keyword editor and quick block reject oversized values before writes, including case expansion', async () => {
+  const { gm, requests, writes, store } = sharedStorage();
+  gm.failedKey = keys.position;
+  const tab = await openTab(gm);
+  assert.equal(tab.version, '9.8.7');
+  assert.equal(tab.position, null);
+  assert.equal(requests.length, 1);
+  writes.length = 0;
+  assert.equal(await tab.callbacks.onBlockedKeywordsChange('ok\n' + 'a'.repeat(241)), false);
+  assert.equal(await tab.callbacks.onBlockKeyword('İ'.repeat(121)), false);
+  assert.match(tab.view.error, /单条关键词不能超过 240 个字符/);
+  assert.deepEqual(writes, []);
+  assert.equal(await tab.callbacks.onBlockKeyword('a'.repeat(240)), true);
+  assert.equal(tab.view.error, null);
+  assert.equal(await tab.callbacks.onIncludeQuotedTweetsChange(true), true);
+  assert.equal(store[keys.settings].includeQuotedTweets, true);
+});
 
 test('keyword blocking normalizes user settings and matches tweet text without case or spacing differences', () => {
   const settings = core.normalizeSettings({
@@ -34,6 +339,9 @@ test('keyword blocking normalizes user settings and matches tweet text without c
   );
   assert.equal(core.findBlockedKeyword('欢迎私信了解详情', settings.blockedKeywords), '私信了解');
   assert.equal(core.findBlockedKeyword('A specific, ordinary reply.', settings.blockedKeywords), null);
+  const compiled = core.compileBlockedKeywords([' Ｇreat   insight ', 'great Insight']);
+  assert.deepEqual(compiled, [{ keyword: 'Great insight', normalized: 'great insight' }]);
+  assert.equal(core.findBlockedKeyword('GREAT insight!', compiled), 'Great insight');
 });
 
 test('keyword blocking inspects only the tweet body rendered by X', () => {
@@ -59,6 +367,10 @@ test('keyword blocking inspects only the tweet body rendered by X', () => {
   assert.equal(core.findBlockedKeywordInContent(item, ['great insight']), 'great insight');
   assert.equal(core.findBlockedKeywordInContent(item, ['Blocked Author']), null);
   assert.equal(core.findBlockedKeywordInContent(item, ['Card summary']), null);
+  const compiled = core.compileBlockedKeywords(['Card summary']);
+  assert.equal(core.findBlockedKeywordInContent(item, compiled, { includeQuotedTweets: false }), null);
+  assert.equal(core.findBlockedKeywordInContent(item, compiled, { includeQuotedTweets: true }), 'Card summary');
+  assert.equal(core.findBlockedKeywordInContent(item, ['Card summary'], { includeQuotedTweets: true }), 'Card summary');
   assert.equal(core.findBlockedKeywordInContent({ querySelector: () => null }, ['blocked']), null);
   assert.equal(core.findBlockedKeywordInContent({
     querySelector: () => quotedTweet,
@@ -205,6 +517,8 @@ test('a text selection becomes a block candidate only inside one primary tweet b
     rect,
   });
   assert.equal(core.getKeywordSelectionCandidate({ ...selection, isCollapsed: true }), null);
+  assert.equal(core.getKeywordSelectionCandidate({ ...selection, toString: () => 'a'.repeat(241) }), null);
+  assert.equal(core.getKeywordSelectionCandidate({ ...selection, toString: () => 'İ'.repeat(121) }), null);
   assert.equal(core.getKeywordSelectionCandidate({
     ...selection,
     getRangeAt: () => ({ ...range, endContainer: { parentElement: { closest: () => ({}) } } }),
@@ -329,6 +643,7 @@ test('avatar blocking binds only to the avatar link for the current tweet author
 });
 
 test('metadata targets desktop Tampermonkey without public list permissions', () => {
+  assert.deepEqual(metadataValues('version'), ['0.7.5']);
   assert.deepEqual(metadataValues('inject-into'), []);
   assert.deepEqual(metadataValues('match'), ['https://x.com/*', 'https://twitter.com/*']);
   assert.deepEqual(metadataValues('connect'), [
@@ -365,6 +680,8 @@ test('settings panel exposes a local multiline keyword editor that can be saved 
   assert.match(scriptText, /data-action="save-keywords"/);
   assert.match(scriptText, /callbacks\.onBlockedKeywordsChange\(elements\.blockedKeywords\.value\)/);
   assert.match(scriptText, /仅匹配推文正文/);
+  assert.match(scriptText, /（每条不超过 240 字）/);
+  assert.match(scriptText, /同时匹配引用推文正文/);
 });
 
 test('published userscript exposes unified multi-device filter sync controls', () => {
@@ -409,7 +726,7 @@ test('retired caches are deleted without being read and personal keys are untouc
 });
 
 test('existing personal settings survive while retired automatic list controls are discarded', () => {
-  assert.deepEqual(core.normalizeSettings({enabled:false, hideConfirmed:true, blockedKeywords:[' keep me ']}), {enabled:false, blockedKeywords:['keep me']});
+  assert.deepEqual(core.normalizeSettings({enabled:false, hideConfirmed:true, blockedKeywords:[' keep me ']}), {enabled:false, includeQuotedTweets:false, blockedKeywords:['keep me']});
 });
 
 test('floating position is validated and stays within resized desktop viewports', () => {

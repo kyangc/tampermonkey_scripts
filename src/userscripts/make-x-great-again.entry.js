@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Make X Great Again (Userscript)
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.7.4
+// @version      0.7.5
 // @description  Quick-block and sync selected phrases or users, hide spam, generate share cards, and download videos via cobalt on X.
 // @author       kyangc
 // @license      AGPL-3.0-or-later
@@ -37,6 +37,9 @@
   'use strict';
 
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+  const MAX_KEYWORD_LENGTH = 240;
+  const LEGACY_KEYWORD_ERROR = '存在超过 240 字符的旧关键词，请缩短或删除后再同步。';
+  const NAME_SELECTOR = '[data-testid="User-Name"], [data-testid="UserName"]';
   const FILTER_SYNC_ENDPOINT = 'https://mxga-sync.1109.workers.dev';
   const SYNC_SOURCE_RE = /^[A-Za-z0-9_-]{8,80}$/;
   const ACCOUNT_CONTENT_SELECTOR =
@@ -79,7 +82,7 @@
       : '';
   }
 
-  function normalizeKeywords(value) {
+  function compileBlockedKeywords(value) {
     const rows = typeof value === 'string' ? value.split(/\r?\n/) : value;
     const keywords = [];
     const seen = new Set();
@@ -88,16 +91,26 @@
       const normalized = normalizeMatchText(keyword);
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
-      keywords.push(keyword);
+      keywords.push({ keyword, normalized });
     }
     return keywords;
+  }
+
+  function normalizeKeywords(value) {
+    return compileBlockedKeywords(value).map(({ keyword }) => keyword);
+  }
+
+  function isOversizedKeyword(keyword) {
+    return keyword.length > MAX_KEYWORD_LENGTH || normalizeMatchText(keyword).length > MAX_KEYWORD_LENGTH;
   }
 
   function findBlockedKeyword(text, keywords) {
     const normalizedText = normalizeMatchText(text);
     if (!normalizedText) return null;
-    for (const keyword of normalizeKeywords(keywords)) {
-      if (normalizedText.includes(normalizeMatchText(keyword))) return keyword;
+    const compiled = Array.isArray(keywords) && (!keywords.length || typeof keywords[0]?.normalized === 'string')
+      ? keywords : compileBlockedKeywords(keywords);
+    for (const { keyword, normalized } of compiled) {
+      if (normalizedText.includes(normalized)) return keyword;
     }
     return null;
   }
@@ -112,13 +125,20 @@
       return !(
         linkedCard &&
         linkedCard !== item &&
-        linkedCard.querySelector?.('[data-testid="User-Name"], [data-testid="UserName"]')
+        linkedCard.querySelector?.(NAME_SELECTOR)
       );
     });
     return tweetText || null;
   }
 
-  function findBlockedKeywordInContent(item, keywords) {
+  function findBlockedKeywordInContent(item, keywords, { includeQuotedTweets = false } = {}) {
+    if (includeQuotedTweets && item?.querySelectorAll) {
+      for (const node of item.querySelectorAll('[data-testid="tweetText"]')) {
+        const match = findBlockedKeyword(node.textContent, keywords);
+        if (match) return match;
+      }
+      return null;
+    }
     const tweetText = getPrimaryTweetTextNode(item);
     return findBlockedKeyword(tweetText?.textContent || '', keywords);
   }
@@ -144,7 +164,7 @@
     const article = startTweetText.closest?.('article[data-testid="tweet"]');
     if (!article || getPrimaryTweetTextNode(article) !== startTweetText) return null;
     const keyword = normalizeKeyword(selection.toString?.() || '');
-    if (!keyword) return null;
+    if (!keyword || isOversizedKeyword(keyword)) return null;
     const rect = range.getBoundingClientRect?.();
     if (!rect) return null;
     return { keyword, rect };
@@ -310,6 +330,10 @@
       }
       const keyword = row.deleted ? '' : normalizeKeyword(row.value);
       const key = normalizeMatchText(row.key || keyword);
+      if (
+        row.key?.length > MAX_KEYWORD_LENGTH || row.value?.length > MAX_KEYWORD_LENGTH ||
+        key.length > MAX_KEYWORD_LENGTH || keyword.length > MAX_KEYWORD_LENGTH
+      ) continue;
       if (!key || (!row.deleted && !keyword)) continue;
       items['keyword:' + key] = {
         deleted: row.deleted,
@@ -328,8 +352,8 @@
 
   function filterItems(filters) {
     const items = new Map();
-    normalizeKeywords(filters?.blockedKeywords).forEach((keyword, order) => {
-      const key = normalizeMatchText(keyword);
+    compileBlockedKeywords(filters?.blockedKeywords).forEach(({ keyword, normalized: key }, order) => {
+      if (keyword.length > MAX_KEYWORD_LENGTH || key.length > MAX_KEYWORD_LENGTH) return;
       items.set('keyword:' + key, {
         key,
         kind: 'keyword',
@@ -450,6 +474,7 @@
         throw new Error(fetched?.body?.error?.message || '无法读取同步列表。');
       }
 
+      if (options.isCurrent && !await options.isCurrent(token)) return null;
       const prepared = options.prepareDocument
         ? await options.prepareDocument(localState.document, normalizeFilterDocument(fetched.body?.document))
         : localState.document;
@@ -460,6 +485,7 @@
         if (serializeFilterDocument(document) === serializeFilterDocument(remote)) {
           return { document, revision };
         }
+        if (options.isCurrent && !await options.isCurrent(token)) return null;
         const response = await requestJson({
           body: { baseRevision: revision, document },
           headers: {
@@ -503,6 +529,7 @@
 
   const core = {
     claimRuntimeMount,
+    compileBlockedKeywords,
     collectMutationScanItems,
     createFilterSynchronizer,
     createHiddenRegistry,
@@ -545,6 +572,7 @@
 
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
+    includeQuotedTweets: false,
     blockedKeywords: Object.freeze([]),
   });
   function createFilterDeviceId() {
@@ -556,6 +584,7 @@
   function normalizeSettings(raw) {
     return {
       enabled: raw?.enabled !== false,
+      includeQuotedTweets: raw?.includeQuotedTweets === true,
       blockedKeywords: normalizeKeywords(raw?.blockedKeywords),
     };
   }
@@ -564,11 +593,15 @@
     if (!gm || typeof gm.getValue !== 'function' || typeof gm.setValue !== 'function') {
       throw new Error('当前 userscript 管理器没有提供 GM 存储接口');
     }
+    async function getStrict(key, fallback) {
+      const value = await gm.getValue(key, fallback);
+      return value === undefined ? fallback : value;
+    }
     return {
+      getStrict,
       async get(key, fallback) {
         try {
-          const value = await gm.getValue(key, fallback);
-          return value === undefined ? fallback : value;
+          return await getStrict(key, fallback);
         } catch (_error) {
           return fallback;
         }
@@ -702,14 +735,14 @@
     const pendingItems = new Set();
 
     function processContentItem(item) {
-      const nameBlock = item.querySelector('[data-testid="User-Name"]');
+      const nameBlock = item.querySelector(NAME_SELECTOR);
       const handle = handleFromNameBlock(nameBlock);
       if (!nameBlock || !handle) return;
       const normalized = normalizeHandle(handle);
       const cell = cellForContent(item);
       if (
         state.hidden.has(normalized) ||
-        findBlockedKeywordInContent(item, state.settings.blockedKeywords)
+        findBlockedKeywordInContent(item, state.compiledKeywords, state.settings)
       ) {
         hideContentLocally(item, normalized);
         return;
@@ -753,7 +786,7 @@
     function hideVisible(handle) {
       const normalized = normalizeHandle(handle);
       for (const item of document.querySelectorAll(ACCOUNT_CONTENT_SELECTOR)) {
-        const nameBlock = item.querySelector('[data-testid="User-Name"]');
+        const nameBlock = item.querySelector(NAME_SELECTOR);
         if (normalizeHandle(handleFromNameBlock(nameBlock)) !== normalized) continue;
         hideContentLocally(item, normalized);
       }
@@ -792,42 +825,39 @@
     const filterSynchronizer = createFilterSynchronizer({
       endpoint: FILTER_SYNC_ENDPOINT,
       requestJson,
+      isCurrent: isSyncCurrent,
       prepareDocument: (local, remote) => cobaltConfigSync.prepare(local, remote, state.filterSync.deviceId),
     });
-    const [storedSettings, storedHidden, storedPosition, storedFilterSync] = await Promise.all([
-      storage.get(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
-      storage.get(STORAGE_KEYS.hidden, []),
-      storage.get(STORAGE_KEYS.position, null),
-      storage.get(STORAGE_KEYS.filterSync, null),
-    ]);
-
-    const filterSync = normalizeFilterSyncState(storedFilterSync);
-    if (!filterSync.deviceId) filterSync.deviceId = createFilterDeviceId();
-
     const state = {
-      settings: normalizeSettings(storedSettings),
-      hidden: createHiddenRegistry(storedHidden),
+      settings: DEFAULT_SETTINGS,
+      compiledKeywords: [],
+      hasOversizedKeywords: false,
+      hidden: createHiddenRegistry([]),
       error: null,
-      filterSync,
+      filterSync: normalizeFilterSyncState(null),
+      syncSuspended: false,
       filterSyncing: false,
       filterSyncError: '',
     };
-    if (state.filterSync.token) {
-      state.filterSync.document = reconcileFilterDocument(
-        state.filterSync.document,
-        {
-          blockedKeywords: state.settings.blockedKeywords,
-          hiddenRecords: state.hidden.list(),
-        },
-        { deviceId: state.filterSync.deviceId },
-      );
-    }
 
     let scanner;
     let ui;
     let filterSyncPromise = null;
     let filterSyncTimer = 0;
     let filterSyncQueued = false;
+    const [storedPosition] = await Promise.all([
+      storage.get(STORAGE_KEYS.position, null),
+      reloadStoredState(),
+    ]);
+
+    function applySettings(settings) {
+      state.settings = settings;
+      state.compiledKeywords = compileBlockedKeywords(settings.blockedKeywords);
+      state.hasOversizedKeywords = settings.blockedKeywords.some(isOversizedKeyword);
+      if (state.hasOversizedKeywords) state.filterSyncError = LEGACY_KEYWORD_ERROR;
+      else if (state.filterSyncError === LEGACY_KEYWORD_ERROR) state.filterSyncError = '';
+    }
+
     function render() {
       ui.render({
         settings: state.settings,
@@ -839,6 +869,15 @@
         },
         error: state.error,
       });
+    }
+
+    async function reloadHidden() {
+      try {
+        state.hidden = createHiddenRegistry(await storage.getStrict(STORAGE_KEYS.hidden, []));
+        return true;
+      } catch (error) {
+        return suspendSync(error);
+      }
     }
 
     async function persistHidden() {
@@ -853,6 +892,7 @@
     }
 
     async function restoreHandle(handle) {
+      if (state.syncSuspended || !await reloadHidden()) return;
       if (!state.hidden.restore(handle)) return;
       scanner.restoreVisible(handle);
       render();
@@ -860,6 +900,7 @@
     }
 
     async function hideHandle(handle) {
+      if (state.syncSuspended || !await reloadHidden()) return;
       const presentation = { categoryText: '手动屏蔽', tierText: '' };
       if (!state.hidden.hide(handle, presentation)) return;
       if (state.settings.enabled) scanner.hideVisible(handle);
@@ -869,8 +910,23 @@
     }
 
     async function updateSettings(patch) {
-      const previousKeywords = state.settings.blockedKeywords.join('\n');
-      state.settings = normalizeSettings({ ...state.settings, ...patch });
+      if (state.syncSuspended) return false;
+      let current;
+      try {
+        current = normalizeSettings(await storage.getStrict(STORAGE_KEYS.settings, DEFAULT_SETTINGS));
+      } catch (error) {
+        return suspendSync(error);
+      }
+      const changes = typeof patch === 'function' ? patch(current) : patch;
+      const settings = normalizeSettings({ ...current, ...changes });
+      if (settings.blockedKeywords.some(isOversizedKeyword)) {
+        applySettings(current);
+        state.error = '单条关键词不能超过 240 个字符';
+        render();
+        return false;
+      }
+      const previousKeywords = current.blockedKeywords.join('\n');
+      applySettings(settings);
       render();
       scanner.schedule();
       try {
@@ -889,9 +945,9 @@
     }
 
     async function blockKeyword(keyword) {
-      await updateSettings({
-        blockedKeywords: [...state.settings.blockedKeywords, keyword],
-      });
+      return updateSettings(({ blockedKeywords }) => ({
+        blockedKeywords: [...blockedKeywords, keyword],
+      }));
     }
 
     function currentFilters() {
@@ -906,7 +962,8 @@
     }
 
     async function recordFilterChange() {
-      if (!state.filterSync.token) return;
+      const token = state.filterSync.token;
+      if (!token || state.syncSuspended || !await reloadStoredState(token)) return;
       state.filterSync.document = reconcileFilterDocument(
         state.filterSync.document,
         currentFilters(),
@@ -922,35 +979,43 @@
     }
 
     async function performFilterSync() {
-      if (!state.filterSync.token) return;
+      const initiatingToken = state.filterSync.token;
+      if (!initiatingToken || state.syncSuspended || state.hasOversizedKeywords) return;
       state.filterSyncing = true;
       state.filterSyncError = '';
       render();
       try {
-        state.filterSync.document = reconcileFilterDocument(
+        if (!await reloadStoredState(initiatingToken)) return;
+        const localDocument = reconcileFilterDocument(
           state.filterSync.document,
           currentFilters(),
           { deviceId: state.filterSync.deviceId },
         );
-        await persistFilterSync();
-        const result = await filterSynchronizer.sync(state.filterSync);
+        if (!await isSyncCurrent(initiatingToken)) return;
+        const result = await filterSynchronizer.sync({ ...state.filterSync, document: localDocument });
+        if (!result || !await reloadStoredState(initiatingToken)) return;
         const document = mergeFilterDocuments(result.document, state.filterSync.document);
         const needsAnotherPush =
           serializeFilterDocument(document) !== serializeFilterDocument(result.document);
         const filters = materializeFilterDocument(document);
-        state.filterSync.document = document;
-        state.filterSync.revision = result.revision;
-        state.filterSync.lastSyncAt = Date.now();
-        state.settings = normalizeSettings({
-          ...state.settings,
-          blockedKeywords: filters.blockedKeywords,
-        });
-        state.hidden = createHiddenRegistry(filters.hiddenRecords);
-        await Promise.all([
-          storage.set(STORAGE_KEYS.settings, state.settings),
-          storage.set(STORAGE_KEYS.hidden, state.hidden.list()),
-          persistFilterSync(),
-        ]);
+        const nextSettings = { ...state.settings, blockedKeywords: filters.blockedKeywords };
+        const nextHidden = createHiddenRegistry(filters.hiddenRecords);
+        // A downloaded rule must be stored locally before it becomes the baseline for deletions.
+        try {
+          await Promise.all([
+            storage.set(STORAGE_KEYS.settings, nextSettings),
+            storage.set(STORAGE_KEYS.hidden, nextHidden.list()),
+          ]);
+        } catch (error) {
+          if (await reloadStoredState()) state.filterSyncError = '同步规则保存失败：' + errorMessage(error);
+          return;
+        }
+        if (!await isSyncCurrent(initiatingToken)) return;
+        applySettings(nextSettings);
+        state.hidden = nextHidden;
+        state.filterSync = { ...state.filterSync, document, revision: result.revision, lastSyncAt: Date.now() };
+        await persistFilterSync();
+        if (!await isSyncCurrent(initiatingToken)) return;
         const cobaltApplied = await cobaltConfigSync.apply(document.cobalt);
         scanner.schedule();
         if (!cobaltApplied) filterSyncQueued = true;
@@ -964,7 +1029,7 @@
     }
 
     function syncFiltersNow() {
-      if (!state.filterSync.token) return Promise.resolve();
+      if (state.syncSuspended || state.hasOversizedKeywords || !state.filterSync.token) return Promise.resolve();
       if (filterSyncPromise) {
         filterSyncQueued = true;
         return filterSyncPromise;
@@ -995,6 +1060,7 @@
       }
       try {
         global.clearTimeout(filterSyncTimer);
+        if (!await reloadStoredState() || (token && state.hasOversizedKeywords)) return;
         state.filterSync.token = token;
         state.filterSyncError = '';
         if (!token) {
@@ -1018,15 +1084,55 @@
       }
     }
 
-    async function reloadStoredState() {
-      const [settings, hiddenRecords] = await Promise.all([
-        storage.get(STORAGE_KEYS.settings, state.settings),
-        storage.get(STORAGE_KEYS.hidden, state.hidden.list()),
-      ]);
-      state.settings = normalizeSettings(settings);
-      state.hidden = createHiddenRegistry(hiddenRecords);
-      render();
-      scanner.schedule();
+    function suspendSync(error) {
+      state.syncSuspended = true;
+      state.error = state.filterSyncError = '个人规则读取失败，已暂停同步，将自动重试：' + errorMessage(error);
+      if (ui) render();
+      return false;
+    }
+
+    async function isSyncCurrent(token) {
+      if (state.syncSuspended || state.hasOversizedKeywords) return false;
+      try {
+        const stored = await storage.getStrict(STORAGE_KEYS.filterSync, null);
+        if (stored?.token === token && state.filterSync.token === token) return true;
+        await reloadStoredState();
+        return false;
+      } catch (error) {
+        return suspendSync(error);
+      }
+    }
+
+    async function reloadStoredState(initiatingToken) {
+      try {
+        // Read the rules together with their document so stale tabs cannot turn new edits into removals.
+        const [settings, hiddenRecords, storedSync] = await Promise.all([
+          storage.getStrict(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
+          storage.getStrict(STORAGE_KEYS.hidden, []),
+          storage.getStrict(STORAGE_KEYS.filterSync, null),
+        ]);
+        const sync = normalizeFilterSyncState(storedSync);
+        sync.deviceId ||= state.filterSync.deviceId || createFilterDeviceId();
+        if (state.syncSuspended) {
+          state.syncSuspended = false;
+          state.error = null;
+          state.filterSyncError = '';
+        }
+        applySettings(normalizeSettings(settings));
+        const current = !initiatingToken || (sync.token === initiatingToken && !state.hasOversizedKeywords);
+        if (initiatingToken && current && state.filterSync.token === initiatingToken) {
+          sync.document = mergeFilterDocuments(sync.document, state.filterSync.document);
+        }
+        state.filterSync = sync;
+        state.hidden = createHiddenRegistry(hiddenRecords);
+        if (ui && (!initiatingToken || !current)) {
+          render();
+          scanner.schedule();
+        }
+        return current;
+      } catch (error) {
+        return suspendSync(error);
+      }
     }
 
     document.addEventListener('mxga-cobalt-config-saved', () => {
@@ -1044,9 +1150,8 @@
         onBlockedKeywordsChange: (blockedKeywords) => {
           return updateSettings({ blockedKeywords });
         },
-        onBlockKeyword: (keyword) => {
-          void blockKeyword(keyword);
-        },
+        onIncludeQuotedTweetsChange: (includeQuotedTweets) => updateSettings({ includeQuotedTweets }),
+        onBlockKeyword: blockKeyword,
         onFilterSync: () => {
           void syncFiltersNow();
         },
@@ -1061,6 +1166,7 @@
         onPositionChange: (position) => storage.set(STORAGE_KEYS.position, position),
       },
       storedPosition,
+      gm.info?.script?.version || '0.7.5',
     );
     scanner = createScanner(state, ui);
     render();
@@ -1114,7 +1220,8 @@
     global.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
       scanner.schedule();
-      if (Date.now() - state.filterSync.lastSyncAt >= 30000) void syncFiltersNow();
+      if (state.syncSuspended) void reloadStoredState().then(syncFiltersNow);
+      else if (Date.now() - state.filterSync.lastSyncAt >= 30000) void syncFiltersNow();
     }, 15000);
 
     void syncFiltersNow();

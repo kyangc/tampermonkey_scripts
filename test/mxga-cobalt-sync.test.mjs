@@ -82,3 +82,29 @@ test('unavailable v2 endpoint stops before preparing or sending configuration', 
   assert.equal(calls[0].method,'GET');
   assert.equal(calls[0].body,undefined);
 });
+
+test('disconnect during snapshot fetch or cobalt preparation prevents upload', async () => {
+  for (const disconnectAt of ['fetch', 'prepare']) {
+    const a = device({ 'mxga:cobalt:v1': config });
+    const calls = [];
+    const token = 'write-token-long-enough-for-tests';
+    let current = token;
+    const sync = core.createFilterSynchronizer({
+      endpoint: 'https://sync.example/',
+      isCurrent: async (initiatingToken) => initiatingToken === current,
+      requestJson: async ({ method }) => {
+        calls.push(method);
+        if (disconnectAt === 'fetch') current = '';
+        return { status: 200, body: { document: empty() } };
+      },
+      prepareDocument: async (local, remote) => {
+        calls.push('prepare');
+        const document = await a.sync.prepare(local, remote, 'device-first');
+        current = '';
+        return document;
+      },
+    });
+    assert.equal(await sync.sync({ token, document: empty() }), null);
+    assert.deepEqual(calls, disconnectAt === 'fetch' ? ['GET'] : ['GET', 'prepare']);
+  }
+});

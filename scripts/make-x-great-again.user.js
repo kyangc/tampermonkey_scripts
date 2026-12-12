@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Make X Great Again (Userscript)
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.7.4
+// @version      0.7.5
 // @description  Quick-block and sync selected phrases or users, hide spam, generate share cards, and download videos via cobalt on X.
 // @author       kyangc
 // @license      AGPL-3.0-or-later
@@ -37,6 +37,9 @@
   'use strict';
 
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+  const MAX_KEYWORD_LENGTH = 240;
+  const LEGACY_KEYWORD_ERROR = '存在超过 240 字符的旧关键词，请缩短或删除后再同步。';
+  const NAME_SELECTOR = '[data-testid="User-Name"], [data-testid="UserName"]';
   const FILTER_SYNC_ENDPOINT = 'https://mxga-sync.1109.workers.dev';
   const SYNC_SOURCE_RE = /^[A-Za-z0-9_-]{8,80}$/;
   const ACCOUNT_CONTENT_SELECTOR =
@@ -79,7 +82,7 @@
       : '';
   }
 
-  function normalizeKeywords(value) {
+  function compileBlockedKeywords(value) {
     const rows = typeof value === 'string' ? value.split(/\r?\n/) : value;
     const keywords = [];
     const seen = new Set();
@@ -88,16 +91,26 @@
       const normalized = normalizeMatchText(keyword);
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
-      keywords.push(keyword);
+      keywords.push({ keyword, normalized });
     }
     return keywords;
+  }
+
+  function normalizeKeywords(value) {
+    return compileBlockedKeywords(value).map(({ keyword }) => keyword);
+  }
+
+  function isOversizedKeyword(keyword) {
+    return keyword.length > MAX_KEYWORD_LENGTH || normalizeMatchText(keyword).length > MAX_KEYWORD_LENGTH;
   }
 
   function findBlockedKeyword(text, keywords) {
     const normalizedText = normalizeMatchText(text);
     if (!normalizedText) return null;
-    for (const keyword of normalizeKeywords(keywords)) {
-      if (normalizedText.includes(normalizeMatchText(keyword))) return keyword;
+    const compiled = Array.isArray(keywords) && (!keywords.length || typeof keywords[0]?.normalized === 'string')
+      ? keywords : compileBlockedKeywords(keywords);
+    for (const { keyword, normalized } of compiled) {
+      if (normalizedText.includes(normalized)) return keyword;
     }
     return null;
   }
@@ -112,13 +125,20 @@
       return !(
         linkedCard &&
         linkedCard !== item &&
-        linkedCard.querySelector?.('[data-testid="User-Name"], [data-testid="UserName"]')
+        linkedCard.querySelector?.(NAME_SELECTOR)
       );
     });
     return tweetText || null;
   }
 
-  function findBlockedKeywordInContent(item, keywords) {
+  function findBlockedKeywordInContent(item, keywords, { includeQuotedTweets = false } = {}) {
+    if (includeQuotedTweets && item?.querySelectorAll) {
+      for (const node of item.querySelectorAll('[data-testid="tweetText"]')) {
+        const match = findBlockedKeyword(node.textContent, keywords);
+        if (match) return match;
+      }
+      return null;
+    }
     const tweetText = getPrimaryTweetTextNode(item);
     return findBlockedKeyword(tweetText?.textContent || '', keywords);
   }
@@ -144,7 +164,7 @@
     const article = startTweetText.closest?.('article[data-testid="tweet"]');
     if (!article || getPrimaryTweetTextNode(article) !== startTweetText) return null;
     const keyword = normalizeKeyword(selection.toString?.() || '');
-    if (!keyword) return null;
+    if (!keyword || isOversizedKeyword(keyword)) return null;
     const rect = range.getBoundingClientRect?.();
     if (!rect) return null;
     return { keyword, rect };
@@ -310,6 +330,10 @@
       }
       const keyword = row.deleted ? '' : normalizeKeyword(row.value);
       const key = normalizeMatchText(row.key || keyword);
+      if (
+        row.key?.length > MAX_KEYWORD_LENGTH || row.value?.length > MAX_KEYWORD_LENGTH ||
+        key.length > MAX_KEYWORD_LENGTH || keyword.length > MAX_KEYWORD_LENGTH
+      ) continue;
       if (!key || (!row.deleted && !keyword)) continue;
       items['keyword:' + key] = {
         deleted: row.deleted,
@@ -328,8 +352,8 @@
 
   function filterItems(filters) {
     const items = new Map();
-    normalizeKeywords(filters?.blockedKeywords).forEach((keyword, order) => {
-      const key = normalizeMatchText(keyword);
+    compileBlockedKeywords(filters?.blockedKeywords).forEach(({ keyword, normalized: key }, order) => {
+      if (keyword.length > MAX_KEYWORD_LENGTH || key.length > MAX_KEYWORD_LENGTH) return;
       items.set('keyword:' + key, {
         key,
         kind: 'keyword',
@@ -450,6 +474,7 @@
         throw new Error(fetched?.body?.error?.message || '无法读取同步列表。');
       }
 
+      if (options.isCurrent && !await options.isCurrent(token)) return null;
       const prepared = options.prepareDocument
         ? await options.prepareDocument(localState.document, normalizeFilterDocument(fetched.body?.document))
         : localState.document;
@@ -460,6 +485,7 @@
         if (serializeFilterDocument(document) === serializeFilterDocument(remote)) {
           return { document, revision };
         }
+        if (options.isCurrent && !await options.isCurrent(token)) return null;
         const response = await requestJson({
           body: { baseRevision: revision, document },
           headers: {
@@ -503,6 +529,7 @@
 
   const core = {
     claimRuntimeMount,
+    compileBlockedKeywords,
     collectMutationScanItems,
     createFilterSynchronizer,
     createHiddenRegistry,
@@ -545,6 +572,7 @@
 
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
+    includeQuotedTweets: false,
     blockedKeywords: Object.freeze([]),
   });
   function createFilterDeviceId() {
@@ -556,6 +584,7 @@
   function normalizeSettings(raw) {
     return {
       enabled: raw?.enabled !== false,
+      includeQuotedTweets: raw?.includeQuotedTweets === true,
       blockedKeywords: normalizeKeywords(raw?.blockedKeywords),
     };
   }
@@ -564,11 +593,15 @@
     if (!gm || typeof gm.getValue !== 'function' || typeof gm.setValue !== 'function') {
       throw new Error('当前 userscript 管理器没有提供 GM 存储接口');
     }
+    async function getStrict(key, fallback) {
+      const value = await gm.getValue(key, fallback);
+      return value === undefined ? fallback : value;
+    }
     return {
+      getStrict,
       async get(key, fallback) {
         try {
-          const value = await gm.getValue(key, fallback);
-          return value === undefined ? fallback : value;
+          return await getStrict(key, fallback);
         } catch (_error) {
           return fallback;
         }
@@ -702,14 +735,14 @@
     const pendingItems = new Set();
 
     function processContentItem(item) {
-      const nameBlock = item.querySelector('[data-testid="User-Name"]');
+      const nameBlock = item.querySelector(NAME_SELECTOR);
       const handle = handleFromNameBlock(nameBlock);
       if (!nameBlock || !handle) return;
       const normalized = normalizeHandle(handle);
       const cell = cellForContent(item);
       if (
         state.hidden.has(normalized) ||
-        findBlockedKeywordInContent(item, state.settings.blockedKeywords)
+        findBlockedKeywordInContent(item, state.compiledKeywords, state.settings)
       ) {
         hideContentLocally(item, normalized);
         return;
@@ -753,7 +786,7 @@
     function hideVisible(handle) {
       const normalized = normalizeHandle(handle);
       for (const item of document.querySelectorAll(ACCOUNT_CONTENT_SELECTOR)) {
-        const nameBlock = item.querySelector('[data-testid="User-Name"]');
+        const nameBlock = item.querySelector(NAME_SELECTOR);
         if (normalizeHandle(handleFromNameBlock(nameBlock)) !== normalized) continue;
         hideContentLocally(item, normalized);
       }
@@ -792,42 +825,39 @@
     const filterSynchronizer = createFilterSynchronizer({
       endpoint: FILTER_SYNC_ENDPOINT,
       requestJson,
+      isCurrent: isSyncCurrent,
       prepareDocument: (local, remote) => cobaltConfigSync.prepare(local, remote, state.filterSync.deviceId),
     });
-    const [storedSettings, storedHidden, storedPosition, storedFilterSync] = await Promise.all([
-      storage.get(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
-      storage.get(STORAGE_KEYS.hidden, []),
-      storage.get(STORAGE_KEYS.position, null),
-      storage.get(STORAGE_KEYS.filterSync, null),
-    ]);
-
-    const filterSync = normalizeFilterSyncState(storedFilterSync);
-    if (!filterSync.deviceId) filterSync.deviceId = createFilterDeviceId();
-
     const state = {
-      settings: normalizeSettings(storedSettings),
-      hidden: createHiddenRegistry(storedHidden),
+      settings: DEFAULT_SETTINGS,
+      compiledKeywords: [],
+      hasOversizedKeywords: false,
+      hidden: createHiddenRegistry([]),
       error: null,
-      filterSync,
+      filterSync: normalizeFilterSyncState(null),
+      syncSuspended: false,
       filterSyncing: false,
       filterSyncError: '',
     };
-    if (state.filterSync.token) {
-      state.filterSync.document = reconcileFilterDocument(
-        state.filterSync.document,
-        {
-          blockedKeywords: state.settings.blockedKeywords,
-          hiddenRecords: state.hidden.list(),
-        },
-        { deviceId: state.filterSync.deviceId },
-      );
-    }
 
     let scanner;
     let ui;
     let filterSyncPromise = null;
     let filterSyncTimer = 0;
     let filterSyncQueued = false;
+    const [storedPosition] = await Promise.all([
+      storage.get(STORAGE_KEYS.position, null),
+      reloadStoredState(),
+    ]);
+
+    function applySettings(settings) {
+      state.settings = settings;
+      state.compiledKeywords = compileBlockedKeywords(settings.blockedKeywords);
+      state.hasOversizedKeywords = settings.blockedKeywords.some(isOversizedKeyword);
+      if (state.hasOversizedKeywords) state.filterSyncError = LEGACY_KEYWORD_ERROR;
+      else if (state.filterSyncError === LEGACY_KEYWORD_ERROR) state.filterSyncError = '';
+    }
+
     function render() {
       ui.render({
         settings: state.settings,
@@ -839,6 +869,15 @@
         },
         error: state.error,
       });
+    }
+
+    async function reloadHidden() {
+      try {
+        state.hidden = createHiddenRegistry(await storage.getStrict(STORAGE_KEYS.hidden, []));
+        return true;
+      } catch (error) {
+        return suspendSync(error);
+      }
     }
 
     async function persistHidden() {
@@ -853,6 +892,7 @@
     }
 
     async function restoreHandle(handle) {
+      if (state.syncSuspended || !await reloadHidden()) return;
       if (!state.hidden.restore(handle)) return;
       scanner.restoreVisible(handle);
       render();
@@ -860,6 +900,7 @@
     }
 
     async function hideHandle(handle) {
+      if (state.syncSuspended || !await reloadHidden()) return;
       const presentation = { categoryText: '手动屏蔽', tierText: '' };
       if (!state.hidden.hide(handle, presentation)) return;
       if (state.settings.enabled) scanner.hideVisible(handle);
@@ -869,8 +910,23 @@
     }
 
     async function updateSettings(patch) {
-      const previousKeywords = state.settings.blockedKeywords.join('\n');
-      state.settings = normalizeSettings({ ...state.settings, ...patch });
+      if (state.syncSuspended) return false;
+      let current;
+      try {
+        current = normalizeSettings(await storage.getStrict(STORAGE_KEYS.settings, DEFAULT_SETTINGS));
+      } catch (error) {
+        return suspendSync(error);
+      }
+      const changes = typeof patch === 'function' ? patch(current) : patch;
+      const settings = normalizeSettings({ ...current, ...changes });
+      if (settings.blockedKeywords.some(isOversizedKeyword)) {
+        applySettings(current);
+        state.error = '单条关键词不能超过 240 个字符';
+        render();
+        return false;
+      }
+      const previousKeywords = current.blockedKeywords.join('\n');
+      applySettings(settings);
       render();
       scanner.schedule();
       try {
@@ -889,9 +945,9 @@
     }
 
     async function blockKeyword(keyword) {
-      await updateSettings({
-        blockedKeywords: [...state.settings.blockedKeywords, keyword],
-      });
+      return updateSettings(({ blockedKeywords }) => ({
+        blockedKeywords: [...blockedKeywords, keyword],
+      }));
     }
 
     function currentFilters() {
@@ -906,7 +962,8 @@
     }
 
     async function recordFilterChange() {
-      if (!state.filterSync.token) return;
+      const token = state.filterSync.token;
+      if (!token || state.syncSuspended || !await reloadStoredState(token)) return;
       state.filterSync.document = reconcileFilterDocument(
         state.filterSync.document,
         currentFilters(),
@@ -922,35 +979,43 @@
     }
 
     async function performFilterSync() {
-      if (!state.filterSync.token) return;
+      const initiatingToken = state.filterSync.token;
+      if (!initiatingToken || state.syncSuspended || state.hasOversizedKeywords) return;
       state.filterSyncing = true;
       state.filterSyncError = '';
       render();
       try {
-        state.filterSync.document = reconcileFilterDocument(
+        if (!await reloadStoredState(initiatingToken)) return;
+        const localDocument = reconcileFilterDocument(
           state.filterSync.document,
           currentFilters(),
           { deviceId: state.filterSync.deviceId },
         );
-        await persistFilterSync();
-        const result = await filterSynchronizer.sync(state.filterSync);
+        if (!await isSyncCurrent(initiatingToken)) return;
+        const result = await filterSynchronizer.sync({ ...state.filterSync, document: localDocument });
+        if (!result || !await reloadStoredState(initiatingToken)) return;
         const document = mergeFilterDocuments(result.document, state.filterSync.document);
         const needsAnotherPush =
           serializeFilterDocument(document) !== serializeFilterDocument(result.document);
         const filters = materializeFilterDocument(document);
-        state.filterSync.document = document;
-        state.filterSync.revision = result.revision;
-        state.filterSync.lastSyncAt = Date.now();
-        state.settings = normalizeSettings({
-          ...state.settings,
-          blockedKeywords: filters.blockedKeywords,
-        });
-        state.hidden = createHiddenRegistry(filters.hiddenRecords);
-        await Promise.all([
-          storage.set(STORAGE_KEYS.settings, state.settings),
-          storage.set(STORAGE_KEYS.hidden, state.hidden.list()),
-          persistFilterSync(),
-        ]);
+        const nextSettings = { ...state.settings, blockedKeywords: filters.blockedKeywords };
+        const nextHidden = createHiddenRegistry(filters.hiddenRecords);
+        // A downloaded rule must be stored locally before it becomes the baseline for deletions.
+        try {
+          await Promise.all([
+            storage.set(STORAGE_KEYS.settings, nextSettings),
+            storage.set(STORAGE_KEYS.hidden, nextHidden.list()),
+          ]);
+        } catch (error) {
+          if (await reloadStoredState()) state.filterSyncError = '同步规则保存失败：' + errorMessage(error);
+          return;
+        }
+        if (!await isSyncCurrent(initiatingToken)) return;
+        applySettings(nextSettings);
+        state.hidden = nextHidden;
+        state.filterSync = { ...state.filterSync, document, revision: result.revision, lastSyncAt: Date.now() };
+        await persistFilterSync();
+        if (!await isSyncCurrent(initiatingToken)) return;
         const cobaltApplied = await cobaltConfigSync.apply(document.cobalt);
         scanner.schedule();
         if (!cobaltApplied) filterSyncQueued = true;
@@ -964,7 +1029,7 @@
     }
 
     function syncFiltersNow() {
-      if (!state.filterSync.token) return Promise.resolve();
+      if (state.syncSuspended || state.hasOversizedKeywords || !state.filterSync.token) return Promise.resolve();
       if (filterSyncPromise) {
         filterSyncQueued = true;
         return filterSyncPromise;
@@ -995,6 +1060,7 @@
       }
       try {
         global.clearTimeout(filterSyncTimer);
+        if (!await reloadStoredState() || (token && state.hasOversizedKeywords)) return;
         state.filterSync.token = token;
         state.filterSyncError = '';
         if (!token) {
@@ -1018,15 +1084,55 @@
       }
     }
 
-    async function reloadStoredState() {
-      const [settings, hiddenRecords] = await Promise.all([
-        storage.get(STORAGE_KEYS.settings, state.settings),
-        storage.get(STORAGE_KEYS.hidden, state.hidden.list()),
-      ]);
-      state.settings = normalizeSettings(settings);
-      state.hidden = createHiddenRegistry(hiddenRecords);
-      render();
-      scanner.schedule();
+    function suspendSync(error) {
+      state.syncSuspended = true;
+      state.error = state.filterSyncError = '个人规则读取失败，已暂停同步，将自动重试：' + errorMessage(error);
+      if (ui) render();
+      return false;
+    }
+
+    async function isSyncCurrent(token) {
+      if (state.syncSuspended || state.hasOversizedKeywords) return false;
+      try {
+        const stored = await storage.getStrict(STORAGE_KEYS.filterSync, null);
+        if (stored?.token === token && state.filterSync.token === token) return true;
+        await reloadStoredState();
+        return false;
+      } catch (error) {
+        return suspendSync(error);
+      }
+    }
+
+    async function reloadStoredState(initiatingToken) {
+      try {
+        // Read the rules together with their document so stale tabs cannot turn new edits into removals.
+        const [settings, hiddenRecords, storedSync] = await Promise.all([
+          storage.getStrict(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
+          storage.getStrict(STORAGE_KEYS.hidden, []),
+          storage.getStrict(STORAGE_KEYS.filterSync, null),
+        ]);
+        const sync = normalizeFilterSyncState(storedSync);
+        sync.deviceId ||= state.filterSync.deviceId || createFilterDeviceId();
+        if (state.syncSuspended) {
+          state.syncSuspended = false;
+          state.error = null;
+          state.filterSyncError = '';
+        }
+        applySettings(normalizeSettings(settings));
+        const current = !initiatingToken || (sync.token === initiatingToken && !state.hasOversizedKeywords);
+        if (initiatingToken && current && state.filterSync.token === initiatingToken) {
+          sync.document = mergeFilterDocuments(sync.document, state.filterSync.document);
+        }
+        state.filterSync = sync;
+        state.hidden = createHiddenRegistry(hiddenRecords);
+        if (ui && (!initiatingToken || !current)) {
+          render();
+          scanner.schedule();
+        }
+        return current;
+      } catch (error) {
+        return suspendSync(error);
+      }
     }
 
     document.addEventListener('mxga-cobalt-config-saved', () => {
@@ -1044,9 +1150,8 @@
         onBlockedKeywordsChange: (blockedKeywords) => {
           return updateSettings({ blockedKeywords });
         },
-        onBlockKeyword: (keyword) => {
-          void blockKeyword(keyword);
-        },
+        onIncludeQuotedTweetsChange: (includeQuotedTweets) => updateSettings({ includeQuotedTweets }),
+        onBlockKeyword: blockKeyword,
         onFilterSync: () => {
           void syncFiltersNow();
         },
@@ -1061,6 +1166,7 @@
         onPositionChange: (position) => storage.set(STORAGE_KEYS.position, position),
       },
       storedPosition,
+      gm.info?.script?.version || '0.7.5',
     );
     scanner = createScanner(state, ui);
     render();
@@ -1114,7 +1220,8 @@
     global.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
       scanner.schedule();
-      if (Date.now() - state.filterSync.lastSyncAt >= 30000) void syncFiltersNow();
+      if (state.syncSuspended) void reloadStoredState().then(syncFiltersNow);
+      else if (Date.now() - state.filterSync.lastSyncAt >= 30000) void syncFiltersNow();
     }, 15000);
 
     void syncFiltersNow();
@@ -1144,7 +1251,7 @@ function getMxgaDock(position, viewport, control) {
   };
 }
 
-function createMxgaUi(global, callbacks, initialPosition) {
+function createMxgaUi(global, callbacks, initialPosition, version) {
   const document = global.document;
   const host = document.createElement('div');
   host.id = 'mxga-userscript-root';
@@ -1194,8 +1301,9 @@ function createMxgaUi(global, callbacks, initialPosition) {
         <div class="notice" role="status" aria-live="polite" hidden></div>
         <section id="mxga-keywords" role="tabpanel" aria-labelledby="mxga-tab-keywords" data-page="keywords">
           <div class="section-heading"><h3>关键词屏蔽</h3><span class="count" data-role="keyword-count"></span></div>
-          <p class="help">每行一个词或短语。仅匹配推文正文，忽略大小写与连续空白；清空并保存即可停用。</p>
+          <p class="help">每行一个词或短语（每条不超过 240 字）。默认仅匹配推文正文，忽略大小写与连续空白；清空并保存即可停用。</p>
           <textarea class="keyword-editor" data-role="blocked-keywords" aria-label="关键词屏蔽列表" placeholder="每行一个关键词或完整短语" spellcheck="false"></textarea>
+          <label class="enabled"><input type="checkbox" data-role="include-quoted-tweets">同时匹配引用推文正文</label>
           <div class="actions"><span class="save-state" role="status" data-role="save-state">已保存</span><button class="button primary" data-action="save-keywords">保存并应用</button></div>
           <p class="help">也可以在推文中划选文字，点击“屏蔽”直接添加。</p>
         </section>
@@ -1217,7 +1325,7 @@ function createMxgaUi(global, callbacks, initialPosition) {
           <div class="settings-row"><h3>视频下载</h3><p class="help">默认打开 cobalt 网页，也可连接自建 API 自动解析并下载。</p><button class="button" data-action="configure-cobalt">视频下载设置</button></div>
           <div class="settings-row"><h3>浮窗位置</h3><p class="help">拖动 MXGA 按钮，松手后吸附到左右边缘。</p><button class="button" data-action="reset-position">重置位置</button></div>
           <p class="privacy">启用过滤只影响页面隐藏；分享图和下载始终可用。同步不包含浏览页面或命中结果；同步内容仅凭同步密钥读取和修改。</p>
-          <div class="links"><span>MXGA 0.7.4</span><button class="link-button" data-action="open-source">源码 ↗</button><button class="link-button" data-action="open-upstream">原始项目 ↗</button></div>
+          <div class="links"><span data-role="version"></span><button class="link-button" data-action="open-source">源码 ↗</button><button class="link-button" data-action="open-upstream">原始项目 ↗</button></div>
         </section>
       </div>
     </section>
@@ -1225,11 +1333,13 @@ function createMxgaUi(global, callbacks, initialPosition) {
     <section class="selection-toolbar" role="toolbar" aria-label="选中文本操作" hidden><button class="button" data-action="block-selection">屏蔽</button></section>
     <div class="toast" hidden role="status" aria-live="polite"><span></span><button data-action="undo">撤销</button></div>`;
   const role = (name) => root.querySelector(`[data-role="${name}"]`);
+  role('version').textContent = 'MXGA ' + version;
   const action = (name) => root.querySelector(`[data-action="${name}"]`);
   const elements = {
     control: root.querySelector('.control'), panel: root.querySelector('.panel'),
     backdrop: root.querySelector('.backdrop'), notice: root.querySelector('.notice'),
     enabled: role('enabled'), blockedKeywords: role('blocked-keywords'),
+    includeQuotedTweets: role('include-quoted-tweets'),
     filterSyncToken: role('filter-sync-token'), avatarBlock: role('avatar-block'),
     selectionToolbar: root.querySelector('.selection-toolbar'), toast: root.querySelector('.toast'),
   };
@@ -1392,6 +1502,7 @@ function createMxgaUi(global, callbacks, initialPosition) {
   function render(next) {
     view = next;
     elements.enabled.checked = view.settings.enabled;
+    elements.includeQuotedTweets.checked = view.settings.includeQuotedTweets;
     root.querySelector('.dot').classList.toggle('paused', !view.settings.enabled);
     elements.control.setAttribute('aria-label', 'MXGA · ' + (view.settings.enabled ? '过滤已开启' : '过滤已暂停'));
     role('keyword-count').textContent = view.settings.blockedKeywords.length + ' 条';
@@ -1480,6 +1591,7 @@ function createMxgaUi(global, callbacks, initialPosition) {
     else if (name === 'open-upstream') callbacks.onOpenUrl('https://github.com/foru17/make-x-great-again');
   });
   elements.enabled.addEventListener('change', () => callbacks.onEnabledChange(elements.enabled.checked));
+  elements.includeQuotedTweets.addEventListener('change', () => callbacks.onIncludeQuotedTweetsChange(elements.includeQuotedTweets.checked));
   placeControl();
   return { host, render, mountAvatarTrigger, hideAvatarBlock, showSelectionToolbar, hideSelectionToolbar, showUndo };
 }
@@ -4610,7 +4722,11 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
         return null;
       }
       const connector = candidate.querySelector('[data-testid="Tweet-User-Avatar"]')?.nextElementSibling;
-      if (!connector?.matches?.('.r-m5arl1')) return null;
+      if (!connector?.matches?.('.r-m5arl1')) {
+        if (typeof connector?.getBoundingClientRect !== 'function') return null;
+        const rect = connector.getBoundingClientRect();
+        if (!(rect?.width >= 1 && rect.width <= 4 && rect.height >= 16)) return null;
+      }
       const quoteRoot = findQuotedTweetRoot(candidate);
       const candidateId = getStatusId(extractTweetFields(candidate, quoteRoot ? [quoteRoot] : []).statusUrl);
       return candidateId && candidateId !== currentStatusId ? candidate : null;
@@ -4791,10 +4907,29 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     return result;
   }
 
-  function drawTweetTextRuns(context, runs, x, y) {
+  function getCardTheme(theme) {
+    const dark = theme === 'dark';
+    return {
+      outerBg: dark ? '#0f1419' : '#f4f7fb',
+      cardBg: dark ? '#15202b' : '#ffffff',
+      cardBorder: dark ? '#38444d' : 'rgba(15,20,25,0.08)',
+      primaryText: dark ? '#f7f9f9' : '#0f1419',
+      secondaryText: dark ? '#8b98a5' : '#536471',
+      divider: dark ? '#2f3336' : '#eff3f4',
+      accent: '#1d9bf0',
+      nestedBg: dark ? '#192734' : '#ffffff',
+      mediaBorder: dark ? '#38444d' : '#cfd9df',
+      mediaBg: dark ? '#22303c' : '#f7f9f9',
+      placeholderBg: dark ? '#22303c' : '#eff3f4',
+      qrBg: dark ? '#ffffff' : null,
+      qrModules: '#0f1419',
+    };
+  }
+
+  function drawTweetTextRuns(context, runs, x, y, theme = getCardTheme()) {
     let cursorX = x;
     for (const run of runs) {
-      context.fillStyle = run.kind === 'accent' ? '#1d9bf0' : '#0f1419';
+      context.fillStyle = run.kind === 'accent' ? theme.accent : theme.primaryText;
       context.fillText(run.text, cursorX, y);
       cursorX += context.measureText(run.text).width;
     }
@@ -5192,9 +5327,9 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     return /^(?:share|share post|分享|分享帖子|分享貼文|ポストを共有|게시물 공유하기|partager le post|compartir post|post teilen|condividi post|compartilhar post)$/i.test(label);
   }
 
-  function getMediaRenderConfig(count) {
+  function getMediaRenderConfig(count, theme = getCardTheme()) {
     return {
-      borderColor: '#cfd9df',
+      borderColor: theme.mediaBorder,
       borderWidth: 3,
       fit: Number(count) === 1 ? 'contain' : 'cover',
     };
@@ -5316,6 +5451,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     findNativeVideoDownloadItems,
     extractVideoPosterUrl,
     findShareMenuAnchor,
+    getCardTheme,
     getCanvasRenderSize,
     getMediaLayout,
     getMediaRenderConfig,
@@ -5361,7 +5497,6 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     activeArticle: null,
     mountScheduled: false,
     modalClose: null,
-    renderAbort: null,
   };
 
   function installPageStyle() {
@@ -5414,11 +5549,11 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     }
   }
 
-  function drawBrandLogo(context, x, y) {
+  function drawBrandLogo(context, x, y, theme) {
     const config = getBrandLogoConfig();
-    if (drawSvgGlyph(context, config, x, y, '#0f1419')) return;
+    if (drawSvgGlyph(context, config, x, y, theme.primaryText)) return;
     context.save();
-    context.fillStyle = '#0f1419';
+    context.fillStyle = theme.primaryText;
     context.font = `700 52px ${FONT_STACK}`;
     context.textAlign = 'center';
     context.textBaseline = 'middle';
@@ -5652,7 +5787,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     context.restore();
   }
 
-  function drawImageContain(context, image, rect, radius = 0) {
+  function drawImageContain(context, image, rect, radius, theme) {
     const imageWidth = image.naturalWidth || image.width;
     const imageHeight = image.naturalHeight || image.height;
     if (!(imageWidth > 0) || !(imageHeight > 0)) return;
@@ -5668,14 +5803,14 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, radius);
       context.clip();
     }
-    context.fillStyle = '#f7f9f9';
+    context.fillStyle = theme.mediaBg;
     context.fillRect(rect.x, rect.y, rect.width, rect.height);
     context.drawImage(image, drawX, drawY, drawWidth, drawHeight);
     context.restore();
   }
 
-  function drawMediaBorder(context, rect, config, radius = 22) {
-    const inset = config.borderWidth / 2;
+  function drawMediaBorder(context, rect, borderWidth, radius, theme) {
+    const inset = borderWidth / 2;
     const sourceRadii = typeof radius === 'number'
       ? { topLeft: radius, topRight: radius, bottomRight: radius, bottomLeft: radius }
       : radius;
@@ -5687,12 +5822,12 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       context,
       rect.x + inset,
       rect.y + inset,
-      rect.width - config.borderWidth,
-      rect.height - config.borderWidth,
+      rect.width - borderWidth,
+      rect.height - borderWidth,
       insetRadii,
     );
-    context.strokeStyle = config.borderColor;
-    context.lineWidth = config.borderWidth;
+    context.strokeStyle = theme.mediaBorder;
+    context.lineWidth = borderWidth;
     context.stroke();
     context.restore();
   }
@@ -5754,10 +5889,10 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     drawAvatarInRect(context, asset, tweet, layout.avatarRect);
   }
 
-  function drawMediaPlaceholder(context, rect, radius = 22) {
+  function drawMediaPlaceholder(context, rect, radius, theme) {
     context.save();
     roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, radius);
-    context.fillStyle = '#eff3f4';
+    context.fillStyle = theme.placeholderBg;
     context.fill();
     context.fillStyle = '#8b98a5';
     context.font = `600 30px ${FONT_STACK}`;
@@ -5829,19 +5964,19 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       : undefined;
   }
 
-  function drawTweetMedia(context, tweet, mediaAssets, mediaRects) {
-    const mediaRenderConfig = getMediaRenderConfig(mediaRects.length);
+  function drawTweetMedia(context, tweet, mediaAssets, mediaRects, theme) {
+    const mediaRenderConfig = getMediaRenderConfig(mediaRects.length, theme);
     mediaRects.forEach((rect, index) => {
       const asset = mediaAssets[index];
       const radius = getMediaTileRadii(mediaRects.length, index);
       if (asset?.image && mediaRenderConfig.fit === 'contain') {
-        drawImageContain(context, asset.image, rect, radius);
+        drawImageContain(context, asset.image, rect, radius, theme);
       } else if (asset?.image) {
         drawImageCover(context, asset.image, rect, radius);
       } else {
-        drawMediaPlaceholder(context, rect, radius);
+        drawMediaPlaceholder(context, rect, radius, theme);
       }
-      drawMediaBorder(context, rect, mediaRenderConfig, radius);
+      drawMediaBorder(context, rect, mediaRenderConfig.borderWidth, radius, theme);
       if (tweet.videoPosterUrl && tweet.mediaUrls[index] === tweet.videoPosterUrl) {
         drawVideoPlayOverlay(context, rect);
       }
@@ -5863,20 +5998,20 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     }
   }
 
-  function drawContextTweet(context, contextLayout, assets) {
+  function drawContextTweet(context, contextLayout, assets, theme) {
     const { rect, tweet } = contextLayout;
     context.save();
     roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, 28);
-    context.fillStyle = '#ffffff';
+    context.fillStyle = theme.nestedBg;
     context.fill();
-    context.strokeStyle = '#cfd9df';
+    context.strokeStyle = theme.mediaBorder;
     context.lineWidth = 3;
     context.stroke();
     context.restore();
 
     context.textAlign = 'left';
     context.textBaseline = 'alphabetic';
-    context.fillStyle = '#536471';
+    context.fillStyle = theme.secondaryText;
     context.font = `650 24px ${FONT_STACK}`;
     context.fillText(
       contextLayout.kind === 'reply' ? '回复的推文' : '引用推文',
@@ -5886,7 +6021,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
 
     drawAvatarInRect(context, assets.avatarAsset, tweet, contextLayout.avatarRect);
 
-    context.fillStyle = '#0f1419';
+    context.fillStyle = theme.primaryText;
     context.font = `700 28px ${FONT_STACK}`;
     const badgeSize = 26;
     const badgeReserve = tweet.isVerified ? badgeSize + 8 : 0;
@@ -5909,7 +6044,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
 
     const contextDate = formatContextPublishedAt(tweet.publishedAt);
     const meta = [tweet.handle, contextDate].filter(Boolean).join(' · ');
-    context.fillStyle = '#536471';
+    context.fillStyle = theme.secondaryText;
     context.font = `400 23px ${FONT_STACK}`;
     context.fillText(
       fitCanvasText(context, meta, contextLayout.identityWidth),
@@ -5926,18 +6061,24 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
           runs,
           rect.x + 34,
           contextLayout.textTop + (index + 1) * contextLayout.textLineHeight - 8,
+          theme,
         );
       }
     }
 
-    drawTweetMedia(context, tweet, assets.mediaAssets, contextLayout.mediaRects);
+    drawTweetMedia(context, tweet, assets.mediaAssets, contextLayout.mediaRects, theme);
   }
 
-  function drawQrModules(context, matrix, rect) {
+  function drawQrModules(context, matrix, rect, theme) {
     const moduleCount = matrix.length;
     if (!moduleCount) return;
     const render = getQrRenderConfig(moduleCount, rect);
-    context.fillStyle = '#0f1419';
+    if (theme.qrBg) {
+      roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, 12);
+      context.fillStyle = theme.qrBg;
+      context.fill();
+    }
+    context.fillStyle = theme.qrModules;
     for (let row = 0; row < moduleCount; row += 1) {
       let runStart = -1;
       for (let column = 0; column <= moduleCount; column += 1) {
@@ -5957,7 +6098,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     }
   }
 
-  function drawSourceGuide(context, sourceGuide, qrMatrix) {
+  function drawSourceGuide(context, sourceGuide, qrMatrix, theme) {
     if (!sourceGuide || !qrMatrix.length) return;
     const { qrRect } = sourceGuide;
     const textX = getSourceGuideTextX(sourceGuide, qrMatrix.length);
@@ -5965,11 +6106,11 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
 
     context.textAlign = 'left';
     context.textBaseline = 'alphabetic';
-    context.fillStyle = '#1d9bf0';
+    context.fillStyle = theme.accent;
     context.font = `700 30px ${FONT_STACK}`;
     context.fillText(sourceGuide.label, textX, sourceGuide.labelBaselineY);
 
-    context.fillStyle = '#536471';
+    context.fillStyle = theme.secondaryText;
     context.font = `400 23px ${FONT_STACK}`;
     context.fillText(
       fitCanvasText(context, sourceGuide.url, qrRect.x - textX - 36),
@@ -5977,12 +6118,13 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       sourceGuide.urlBaselineY,
     );
 
-    drawQrModules(context, qrMatrix, qrRect);
+    drawQrModules(context, qrMatrix, qrRect, theme);
 
     context.restore();
   }
 
   async function renderShareCard(rawTweet, options = {}) {
+    const theme = getCardTheme(options.theme);
     const tweet = normalizeTweetData(rawTweet);
     const measureCanvas = document.createElement('canvas');
     const measureContext = measureCanvas.getContext('2d');
@@ -6027,7 +6169,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       context.scale(renderSize.scale, renderSize.scale);
       throwIfAborted(options.signal);
 
-      context.fillStyle = '#f4f7fb';
+      context.fillStyle = theme.outerBg;
       context.fillRect(0, 0, layout.canvasWidth, layout.canvasHeight);
 
       context.save();
@@ -6035,12 +6177,12 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       context.shadowBlur = 44;
       context.shadowOffsetY = 18;
       roundedRectPath(context, layout.card.x, layout.card.y, layout.card.width, layout.card.height, 44);
-      context.fillStyle = '#ffffff';
+      context.fillStyle = theme.cardBg;
       context.fill();
       context.restore();
 
       roundedRectPath(context, layout.card.x, layout.card.y, layout.card.width, layout.card.height, 44);
-      context.strokeStyle = 'rgba(15,20,25,0.08)';
+      context.strokeStyle = theme.cardBorder;
       context.lineWidth = 2;
       context.stroke();
 
@@ -6050,7 +6192,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       const identityWidth = layout.contentWidth - 132 - 100;
       context.textAlign = 'left';
       context.textBaseline = 'alphabetic';
-      context.fillStyle = '#0f1419';
+      context.fillStyle = theme.primaryText;
       context.font = `700 38px ${FONT_STACK}`;
       const verifiedConfig = getVerifiedBadgeConfig();
       const badgeReserve = tweet.isVerified ? verifiedConfig.size + 10 : 0;
@@ -6072,7 +6214,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
         );
         drawVerifiedBadge(context, badgeX, badgeY);
       }
-      context.fillStyle = '#536471';
+      context.fillStyle = theme.secondaryText;
       context.font = `400 30px ${FONT_STACK}`;
       context.fillText(fitCanvasText(context, tweet.handle, identityWidth), identityX, layout.headerTop + 87);
 
@@ -6080,6 +6222,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
         context,
         layout.brandLogoRect.x,
         layout.brandLogoRect.y,
+        theme,
       );
 
       context.textAlign = 'left';
@@ -6093,29 +6236,30 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
             runs,
             layout.contentX,
             layout.textTop + (index + 1) * layout.textLineHeight - 10,
+            theme,
           );
         }
       }
 
-      drawTweetMedia(context, tweet, primaryAssets.mediaAssets, layout.mediaRects);
+      drawTweetMedia(context, tweet, primaryAssets.mediaAssets, layout.mediaRects, theme);
 
       if (layout.contextLayout) {
-        drawContextTweet(context, layout.contextLayout, contextAssets);
+        drawContextTweet(context, layout.contextLayout, contextAssets, theme);
       }
 
-      context.strokeStyle = '#eff3f4';
+      context.strokeStyle = theme.divider;
       context.lineWidth = 2;
       context.beginPath();
       context.moveTo(layout.contentX, layout.footerTop - 26);
       context.lineTo(layout.contentX + layout.contentWidth, layout.footerTop - 26);
       context.stroke();
 
-      context.fillStyle = '#536471';
+      context.fillStyle = theme.secondaryText;
       context.font = `400 27px ${FONT_STACK}`;
       context.textAlign = 'left';
       context.fillText(formatPublishedAt(tweet.publishedAt), layout.contentX, layout.footerTop + 25);
 
-      drawSourceGuide(context, layout.sourceGuide, qrMatrix);
+      drawSourceGuide(context, layout.sourceGuide, qrMatrix, theme);
       throwIfAborted(options.signal);
       return canvas;
     } finally {
@@ -6164,8 +6308,13 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     ]);
   }
 
-  function createShareCardModal(tweet, options = {}) {
+  function createShareCardModal(tweet) {
     state.modalClose?.();
+    const themeKey = 'mxga:share-card-theme:v1';
+    let theme = 'light';
+    try {
+      if (global.localStorage.getItem(themeKey) === 'dark') theme = 'dark';
+    } catch (_) { /* Storage may be disabled. */ }
 
     const host = document.createElement('div');
     host.setAttribute('data-tsc-modal-host', '');
@@ -6181,6 +6330,9 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
         .eyebrow{margin:0 0 4px;color:#1d9bf0;font-size:12px;font-weight:800;letter-spacing:.13em;text-transform:uppercase}
         h2{margin:0;font-size:22px;line-height:1.25;letter-spacing:-.02em}
         .subtitle{margin:6px 0 0;color:#536471;font-size:14px;line-height:1.45}
+        .tools{display:flex;align-items:center;gap:10px;flex:none}
+        .tools .theme{min-height:36px;padding:0 14px;font-size:14px}
+        .tools .theme[aria-pressed=true]{background:#15202b;border-color:#38444d;color:#f7f9f9}
         .close{flex:0 0 auto;display:grid;place-items:center;width:36px;height:36px;border:0;border-radius:999px;background:#eff3f4;color:#0f1419;cursor:pointer;transition:.16s ease}
         .close:hover{background:#dfe5e8;transform:rotate(4deg)}
         .close:focus-visible,.button:focus-visible{outline:3px solid rgba(29,155,240,.32);outline-offset:2px}
@@ -6213,7 +6365,10 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
               <h2 id="tsc-title">生成推文分享图</h2>
               <p class="subtitle">预览确认后，可直接复制 PNG 或下载到本地。</p>
             </div>
-            <button class="close" type="button" aria-label="关闭">✕</button>
+            <div class="tools">
+              <button class="button secondary theme" type="button" aria-pressed="false">深色模式</button>
+              <button class="close" type="button" aria-label="关闭">✕</button>
+            </div>
           </header>
           <div class="preview-shell">
             <div class="loading">
@@ -6221,6 +6376,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
               <p>正在整理推文内容和图片…</p>
             </div>
             <img class="preview" alt="生成的推文分享卡片预览" hidden>
+            <div class="error" hidden></div>
           </div>
           <footer class="footer">
             <p class="status" role="status" aria-live="polite">图片只在当前浏览器中生成，不会上传。</p>
@@ -6236,6 +6392,8 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
 
     const backdrop = shadow.querySelector('.backdrop');
     const closeButton = shadow.querySelector('.close');
+    const themeButton = shadow.querySelector('.theme');
+    const errorBox = shadow.querySelector('.error');
     const loading = shadow.querySelector('.loading');
     const preview = shadow.querySelector('.preview');
     const status = shadow.querySelector('.status');
@@ -6244,15 +6402,16 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
     let previewUrl = '';
     let pngBlob = null;
     let closed = false;
+    let renderAbort;
 
     function close() {
       if (closed) return;
       closed = true;
+      renderAbort?.abort();
       document.removeEventListener('keydown', onKeyDown, true);
       if (previewUrl) global.URL.revokeObjectURL(previewUrl);
       host.remove();
       if (state.modalClose === close) state.modalClose = null;
-      options.onClose?.();
     }
 
     function onKeyDown(event) {
@@ -6267,22 +6426,30 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
       if (event.target === backdrop) close();
     });
     closeButton.addEventListener('click', close);
+    themeButton.addEventListener('click', () => {
+      theme = theme === 'dark' ? 'light' : 'dark';
+      try { global.localStorage.setItem(themeKey, theme); } catch (_) { /* Keep the current preview. */ }
+      void renderPreview();
+    });
     document.addEventListener('keydown', onKeyDown, true);
     state.modalClose = close;
 
     copyButton.addEventListener('click', async () => {
       if (!pngBlob) return;
+      const copied = pngBlob;
       copyButton.disabled = true;
       copyButton.textContent = '正在复制…';
       try {
-        await copyPngBlob(pngBlob);
+        await copyPngBlob(copied);
+        if (pngBlob !== copied) return;
         copyButton.textContent = '已复制 ✓';
         status.textContent = '分享图已复制，可以直接粘贴到聊天或文档中。';
       } catch (error) {
+        if (pngBlob !== copied) return;
         copyButton.textContent = '复制图片';
         status.textContent = `${error?.message || '复制失败'}，请使用“下载 PNG”。`;
       } finally {
-        copyButton.disabled = false;
+        if (pngBlob === copied) copyButton.disabled = false;
       }
     });
 
@@ -6294,16 +6461,34 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
 
     global.setTimeout(() => closeButton.focus(), 0);
 
-    return {
-      close,
-      setError(message) {
-        if (closed) return;
-        loading.innerHTML = `<div class="error"></div>`;
-        loading.querySelector('.error').textContent = message;
-        status.textContent = '没有生成图片，请关闭后重试。';
-      },
-      setReady(blob) {
-        if (closed) return;
+    function setError(message) {
+      loading.hidden = true;
+      errorBox.hidden = false;
+      errorBox.textContent = message;
+      status.textContent = '没有生成图片，请关闭后重试。';
+    }
+
+    async function renderPreview() {
+      renderAbort?.abort();
+      renderAbort = new global.AbortController();
+      const { signal } = renderAbort;
+      themeButton.setAttribute('aria-pressed', String(theme === 'dark'));
+      const palette = getCardTheme(theme);
+      shadow.querySelector('.preview-shell').style.background = palette.outerBg;
+      loading.style.color = palette.secondaryText;
+      if (previewUrl) global.URL.revokeObjectURL(previewUrl);
+      previewUrl = '';
+      pngBlob = null;
+      preview.hidden = errorBox.hidden = true;
+      loading.hidden = false;
+      copyButton.disabled = downloadButton.disabled = true;
+      copyButton.textContent = '复制图片';
+      status.textContent = '图片只在当前浏览器中生成，不会上传。';
+      try {
+        const canvas = await renderShareCard(tweet, { signal, theme });
+        throwIfAborted(signal);
+        const blob = await canvasToPngBlob(canvas);
+        throwIfAborted(signal);
         pngBlob = blob;
         previewUrl = global.URL.createObjectURL(blob);
         preview.src = previewUrl;
@@ -6314,43 +6499,23 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
         if (!global.navigator?.clipboard?.write || typeof global.ClipboardItem !== 'function') {
           copyButton.disabled = true;
           status.textContent = '当前浏览器不支持直接复制图片，可以下载 PNG。';
-        } else {
-          status.textContent = '图片只在当前浏览器中生成，不会上传。';
         }
-      },
-    };
-  }
-
-  async function openShareCard(article) {
-    document.dispatchEvent(new global.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    state.renderAbort?.abort();
-    const renderAbort = new global.AbortController();
-    state.renderAbort = renderAbort;
-    const tweet = extractTweetData(article);
-    const modal = createShareCardModal(tweet, {
-      onClose: () => renderAbort.abort(),
-    });
+      } catch (error) {
+        if (!signal.aborted) setError(`生成分享图失败：${error?.message || '未知错误'}`);
+      }
+    }
 
     if (!(tweet.authorName || tweet.handle) || !(tweet.text || tweet.mediaUrls.length)) {
-      modal.setError('没有从当前推文读取到足够内容。X 可能刚更新了页面结构，请刷新后重试。');
-      renderAbort.abort();
-      if (state.renderAbort === renderAbort) state.renderAbort = null;
+      themeButton.disabled = true;
+      setError('没有从当前推文读取到足够内容。X 可能刚更新了页面结构，请刷新后重试。');
       return;
     }
+    void renderPreview();
+  }
 
-    try {
-      const canvas = await renderShareCard(tweet, { signal: renderAbort.signal });
-      throwIfAborted(renderAbort.signal);
-      const blob = await canvasToPngBlob(canvas);
-      throwIfAborted(renderAbort.signal);
-      modal.setReady(blob);
-    } catch (error) {
-      if (error?.name !== 'AbortError') {
-        modal.setError(`生成分享图失败：${error?.message || '未知错误'}`);
-      }
-    } finally {
-      if (state.renderAbort === renderAbort) state.renderAbort = null;
-    }
+  function openShareCard(article) {
+    document.dispatchEvent(new global.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    createShareCardModal(extractTweetData(article));
   }
 
   function replaceMenuItemLabel(action, label) {

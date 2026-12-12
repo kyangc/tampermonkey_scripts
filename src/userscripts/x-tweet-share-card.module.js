@@ -230,7 +230,11 @@
         return null;
       }
       const connector = candidate.querySelector('[data-testid="Tweet-User-Avatar"]')?.nextElementSibling;
-      if (!connector?.matches?.('.r-m5arl1')) return null;
+      if (!connector?.matches?.('.r-m5arl1')) {
+        if (typeof connector?.getBoundingClientRect !== 'function') return null;
+        const rect = connector.getBoundingClientRect();
+        if (!(rect?.width >= 1 && rect.width <= 4 && rect.height >= 16)) return null;
+      }
       const quoteRoot = findQuotedTweetRoot(candidate);
       const candidateId = getStatusId(extractTweetFields(candidate, quoteRoot ? [quoteRoot] : []).statusUrl);
       return candidateId && candidateId !== currentStatusId ? candidate : null;
@@ -411,10 +415,29 @@
     return result;
   }
 
-  function drawTweetTextRuns(context, runs, x, y) {
+  function getCardTheme(theme) {
+    const dark = theme === 'dark';
+    return {
+      outerBg: dark ? '#0f1419' : '#f4f7fb',
+      cardBg: dark ? '#15202b' : '#ffffff',
+      cardBorder: dark ? '#38444d' : 'rgba(15,20,25,0.08)',
+      primaryText: dark ? '#f7f9f9' : '#0f1419',
+      secondaryText: dark ? '#8b98a5' : '#536471',
+      divider: dark ? '#2f3336' : '#eff3f4',
+      accent: '#1d9bf0',
+      nestedBg: dark ? '#192734' : '#ffffff',
+      mediaBorder: dark ? '#38444d' : '#cfd9df',
+      mediaBg: dark ? '#22303c' : '#f7f9f9',
+      placeholderBg: dark ? '#22303c' : '#eff3f4',
+      qrBg: dark ? '#ffffff' : null,
+      qrModules: '#0f1419',
+    };
+  }
+
+  function drawTweetTextRuns(context, runs, x, y, theme = getCardTheme()) {
     let cursorX = x;
     for (const run of runs) {
-      context.fillStyle = run.kind === 'accent' ? '#1d9bf0' : '#0f1419';
+      context.fillStyle = run.kind === 'accent' ? theme.accent : theme.primaryText;
       context.fillText(run.text, cursorX, y);
       cursorX += context.measureText(run.text).width;
     }
@@ -812,9 +835,9 @@
     return /^(?:share|share post|分享|分享帖子|分享貼文|ポストを共有|게시물 공유하기|partager le post|compartir post|post teilen|condividi post|compartilhar post)$/i.test(label);
   }
 
-  function getMediaRenderConfig(count) {
+  function getMediaRenderConfig(count, theme = getCardTheme()) {
     return {
-      borderColor: '#cfd9df',
+      borderColor: theme.mediaBorder,
       borderWidth: 3,
       fit: Number(count) === 1 ? 'contain' : 'cover',
     };
@@ -936,6 +959,7 @@
     findNativeVideoDownloadItems,
     extractVideoPosterUrl,
     findShareMenuAnchor,
+    getCardTheme,
     getCanvasRenderSize,
     getMediaLayout,
     getMediaRenderConfig,
@@ -981,7 +1005,6 @@
     activeArticle: null,
     mountScheduled: false,
     modalClose: null,
-    renderAbort: null,
   };
 
   function installPageStyle() {
@@ -1034,11 +1057,11 @@
     }
   }
 
-  function drawBrandLogo(context, x, y) {
+  function drawBrandLogo(context, x, y, theme) {
     const config = getBrandLogoConfig();
-    if (drawSvgGlyph(context, config, x, y, '#0f1419')) return;
+    if (drawSvgGlyph(context, config, x, y, theme.primaryText)) return;
     context.save();
-    context.fillStyle = '#0f1419';
+    context.fillStyle = theme.primaryText;
     context.font = `700 52px ${FONT_STACK}`;
     context.textAlign = 'center';
     context.textBaseline = 'middle';
@@ -1272,7 +1295,7 @@
     context.restore();
   }
 
-  function drawImageContain(context, image, rect, radius = 0) {
+  function drawImageContain(context, image, rect, radius, theme) {
     const imageWidth = image.naturalWidth || image.width;
     const imageHeight = image.naturalHeight || image.height;
     if (!(imageWidth > 0) || !(imageHeight > 0)) return;
@@ -1288,14 +1311,14 @@
       roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, radius);
       context.clip();
     }
-    context.fillStyle = '#f7f9f9';
+    context.fillStyle = theme.mediaBg;
     context.fillRect(rect.x, rect.y, rect.width, rect.height);
     context.drawImage(image, drawX, drawY, drawWidth, drawHeight);
     context.restore();
   }
 
-  function drawMediaBorder(context, rect, config, radius = 22) {
-    const inset = config.borderWidth / 2;
+  function drawMediaBorder(context, rect, borderWidth, radius, theme) {
+    const inset = borderWidth / 2;
     const sourceRadii = typeof radius === 'number'
       ? { topLeft: radius, topRight: radius, bottomRight: radius, bottomLeft: radius }
       : radius;
@@ -1307,12 +1330,12 @@
       context,
       rect.x + inset,
       rect.y + inset,
-      rect.width - config.borderWidth,
-      rect.height - config.borderWidth,
+      rect.width - borderWidth,
+      rect.height - borderWidth,
       insetRadii,
     );
-    context.strokeStyle = config.borderColor;
-    context.lineWidth = config.borderWidth;
+    context.strokeStyle = theme.mediaBorder;
+    context.lineWidth = borderWidth;
     context.stroke();
     context.restore();
   }
@@ -1374,10 +1397,10 @@
     drawAvatarInRect(context, asset, tweet, layout.avatarRect);
   }
 
-  function drawMediaPlaceholder(context, rect, radius = 22) {
+  function drawMediaPlaceholder(context, rect, radius, theme) {
     context.save();
     roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, radius);
-    context.fillStyle = '#eff3f4';
+    context.fillStyle = theme.placeholderBg;
     context.fill();
     context.fillStyle = '#8b98a5';
     context.font = `600 30px ${FONT_STACK}`;
@@ -1449,19 +1472,19 @@
       : undefined;
   }
 
-  function drawTweetMedia(context, tweet, mediaAssets, mediaRects) {
-    const mediaRenderConfig = getMediaRenderConfig(mediaRects.length);
+  function drawTweetMedia(context, tweet, mediaAssets, mediaRects, theme) {
+    const mediaRenderConfig = getMediaRenderConfig(mediaRects.length, theme);
     mediaRects.forEach((rect, index) => {
       const asset = mediaAssets[index];
       const radius = getMediaTileRadii(mediaRects.length, index);
       if (asset?.image && mediaRenderConfig.fit === 'contain') {
-        drawImageContain(context, asset.image, rect, radius);
+        drawImageContain(context, asset.image, rect, radius, theme);
       } else if (asset?.image) {
         drawImageCover(context, asset.image, rect, radius);
       } else {
-        drawMediaPlaceholder(context, rect, radius);
+        drawMediaPlaceholder(context, rect, radius, theme);
       }
-      drawMediaBorder(context, rect, mediaRenderConfig, radius);
+      drawMediaBorder(context, rect, mediaRenderConfig.borderWidth, radius, theme);
       if (tweet.videoPosterUrl && tweet.mediaUrls[index] === tweet.videoPosterUrl) {
         drawVideoPlayOverlay(context, rect);
       }
@@ -1483,20 +1506,20 @@
     }
   }
 
-  function drawContextTweet(context, contextLayout, assets) {
+  function drawContextTweet(context, contextLayout, assets, theme) {
     const { rect, tweet } = contextLayout;
     context.save();
     roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, 28);
-    context.fillStyle = '#ffffff';
+    context.fillStyle = theme.nestedBg;
     context.fill();
-    context.strokeStyle = '#cfd9df';
+    context.strokeStyle = theme.mediaBorder;
     context.lineWidth = 3;
     context.stroke();
     context.restore();
 
     context.textAlign = 'left';
     context.textBaseline = 'alphabetic';
-    context.fillStyle = '#536471';
+    context.fillStyle = theme.secondaryText;
     context.font = `650 24px ${FONT_STACK}`;
     context.fillText(
       contextLayout.kind === 'reply' ? '回复的推文' : '引用推文',
@@ -1506,7 +1529,7 @@
 
     drawAvatarInRect(context, assets.avatarAsset, tweet, contextLayout.avatarRect);
 
-    context.fillStyle = '#0f1419';
+    context.fillStyle = theme.primaryText;
     context.font = `700 28px ${FONT_STACK}`;
     const badgeSize = 26;
     const badgeReserve = tweet.isVerified ? badgeSize + 8 : 0;
@@ -1529,7 +1552,7 @@
 
     const contextDate = formatContextPublishedAt(tweet.publishedAt);
     const meta = [tweet.handle, contextDate].filter(Boolean).join(' · ');
-    context.fillStyle = '#536471';
+    context.fillStyle = theme.secondaryText;
     context.font = `400 23px ${FONT_STACK}`;
     context.fillText(
       fitCanvasText(context, meta, contextLayout.identityWidth),
@@ -1546,18 +1569,24 @@
           runs,
           rect.x + 34,
           contextLayout.textTop + (index + 1) * contextLayout.textLineHeight - 8,
+          theme,
         );
       }
     }
 
-    drawTweetMedia(context, tweet, assets.mediaAssets, contextLayout.mediaRects);
+    drawTweetMedia(context, tweet, assets.mediaAssets, contextLayout.mediaRects, theme);
   }
 
-  function drawQrModules(context, matrix, rect) {
+  function drawQrModules(context, matrix, rect, theme) {
     const moduleCount = matrix.length;
     if (!moduleCount) return;
     const render = getQrRenderConfig(moduleCount, rect);
-    context.fillStyle = '#0f1419';
+    if (theme.qrBg) {
+      roundedRectPath(context, rect.x, rect.y, rect.width, rect.height, 12);
+      context.fillStyle = theme.qrBg;
+      context.fill();
+    }
+    context.fillStyle = theme.qrModules;
     for (let row = 0; row < moduleCount; row += 1) {
       let runStart = -1;
       for (let column = 0; column <= moduleCount; column += 1) {
@@ -1577,7 +1606,7 @@
     }
   }
 
-  function drawSourceGuide(context, sourceGuide, qrMatrix) {
+  function drawSourceGuide(context, sourceGuide, qrMatrix, theme) {
     if (!sourceGuide || !qrMatrix.length) return;
     const { qrRect } = sourceGuide;
     const textX = getSourceGuideTextX(sourceGuide, qrMatrix.length);
@@ -1585,11 +1614,11 @@
 
     context.textAlign = 'left';
     context.textBaseline = 'alphabetic';
-    context.fillStyle = '#1d9bf0';
+    context.fillStyle = theme.accent;
     context.font = `700 30px ${FONT_STACK}`;
     context.fillText(sourceGuide.label, textX, sourceGuide.labelBaselineY);
 
-    context.fillStyle = '#536471';
+    context.fillStyle = theme.secondaryText;
     context.font = `400 23px ${FONT_STACK}`;
     context.fillText(
       fitCanvasText(context, sourceGuide.url, qrRect.x - textX - 36),
@@ -1597,12 +1626,13 @@
       sourceGuide.urlBaselineY,
     );
 
-    drawQrModules(context, qrMatrix, qrRect);
+    drawQrModules(context, qrMatrix, qrRect, theme);
 
     context.restore();
   }
 
   async function renderShareCard(rawTweet, options = {}) {
+    const theme = getCardTheme(options.theme);
     const tweet = normalizeTweetData(rawTweet);
     const measureCanvas = document.createElement('canvas');
     const measureContext = measureCanvas.getContext('2d');
@@ -1647,7 +1677,7 @@
       context.scale(renderSize.scale, renderSize.scale);
       throwIfAborted(options.signal);
 
-      context.fillStyle = '#f4f7fb';
+      context.fillStyle = theme.outerBg;
       context.fillRect(0, 0, layout.canvasWidth, layout.canvasHeight);
 
       context.save();
@@ -1655,12 +1685,12 @@
       context.shadowBlur = 44;
       context.shadowOffsetY = 18;
       roundedRectPath(context, layout.card.x, layout.card.y, layout.card.width, layout.card.height, 44);
-      context.fillStyle = '#ffffff';
+      context.fillStyle = theme.cardBg;
       context.fill();
       context.restore();
 
       roundedRectPath(context, layout.card.x, layout.card.y, layout.card.width, layout.card.height, 44);
-      context.strokeStyle = 'rgba(15,20,25,0.08)';
+      context.strokeStyle = theme.cardBorder;
       context.lineWidth = 2;
       context.stroke();
 
@@ -1670,7 +1700,7 @@
       const identityWidth = layout.contentWidth - 132 - 100;
       context.textAlign = 'left';
       context.textBaseline = 'alphabetic';
-      context.fillStyle = '#0f1419';
+      context.fillStyle = theme.primaryText;
       context.font = `700 38px ${FONT_STACK}`;
       const verifiedConfig = getVerifiedBadgeConfig();
       const badgeReserve = tweet.isVerified ? verifiedConfig.size + 10 : 0;
@@ -1692,7 +1722,7 @@
         );
         drawVerifiedBadge(context, badgeX, badgeY);
       }
-      context.fillStyle = '#536471';
+      context.fillStyle = theme.secondaryText;
       context.font = `400 30px ${FONT_STACK}`;
       context.fillText(fitCanvasText(context, tweet.handle, identityWidth), identityX, layout.headerTop + 87);
 
@@ -1700,6 +1730,7 @@
         context,
         layout.brandLogoRect.x,
         layout.brandLogoRect.y,
+        theme,
       );
 
       context.textAlign = 'left';
@@ -1713,29 +1744,30 @@
             runs,
             layout.contentX,
             layout.textTop + (index + 1) * layout.textLineHeight - 10,
+            theme,
           );
         }
       }
 
-      drawTweetMedia(context, tweet, primaryAssets.mediaAssets, layout.mediaRects);
+      drawTweetMedia(context, tweet, primaryAssets.mediaAssets, layout.mediaRects, theme);
 
       if (layout.contextLayout) {
-        drawContextTweet(context, layout.contextLayout, contextAssets);
+        drawContextTweet(context, layout.contextLayout, contextAssets, theme);
       }
 
-      context.strokeStyle = '#eff3f4';
+      context.strokeStyle = theme.divider;
       context.lineWidth = 2;
       context.beginPath();
       context.moveTo(layout.contentX, layout.footerTop - 26);
       context.lineTo(layout.contentX + layout.contentWidth, layout.footerTop - 26);
       context.stroke();
 
-      context.fillStyle = '#536471';
+      context.fillStyle = theme.secondaryText;
       context.font = `400 27px ${FONT_STACK}`;
       context.textAlign = 'left';
       context.fillText(formatPublishedAt(tweet.publishedAt), layout.contentX, layout.footerTop + 25);
 
-      drawSourceGuide(context, layout.sourceGuide, qrMatrix);
+      drawSourceGuide(context, layout.sourceGuide, qrMatrix, theme);
       throwIfAborted(options.signal);
       return canvas;
     } finally {
@@ -1784,8 +1816,13 @@
     ]);
   }
 
-  function createShareCardModal(tweet, options = {}) {
+  function createShareCardModal(tweet) {
     state.modalClose?.();
+    const themeKey = 'mxga:share-card-theme:v1';
+    let theme = 'light';
+    try {
+      if (global.localStorage.getItem(themeKey) === 'dark') theme = 'dark';
+    } catch (_) { /* Storage may be disabled. */ }
 
     const host = document.createElement('div');
     host.setAttribute('data-tsc-modal-host', '');
@@ -1801,6 +1838,9 @@
         .eyebrow{margin:0 0 4px;color:#1d9bf0;font-size:12px;font-weight:800;letter-spacing:.13em;text-transform:uppercase}
         h2{margin:0;font-size:22px;line-height:1.25;letter-spacing:-.02em}
         .subtitle{margin:6px 0 0;color:#536471;font-size:14px;line-height:1.45}
+        .tools{display:flex;align-items:center;gap:10px;flex:none}
+        .tools .theme{min-height:36px;padding:0 14px;font-size:14px}
+        .tools .theme[aria-pressed=true]{background:#15202b;border-color:#38444d;color:#f7f9f9}
         .close{flex:0 0 auto;display:grid;place-items:center;width:36px;height:36px;border:0;border-radius:999px;background:#eff3f4;color:#0f1419;cursor:pointer;transition:.16s ease}
         .close:hover{background:#dfe5e8;transform:rotate(4deg)}
         .close:focus-visible,.button:focus-visible{outline:3px solid rgba(29,155,240,.32);outline-offset:2px}
@@ -1833,7 +1873,10 @@
               <h2 id="tsc-title">生成推文分享图</h2>
               <p class="subtitle">预览确认后，可直接复制 PNG 或下载到本地。</p>
             </div>
-            <button class="close" type="button" aria-label="关闭">✕</button>
+            <div class="tools">
+              <button class="button secondary theme" type="button" aria-pressed="false">深色模式</button>
+              <button class="close" type="button" aria-label="关闭">✕</button>
+            </div>
           </header>
           <div class="preview-shell">
             <div class="loading">
@@ -1841,6 +1884,7 @@
               <p>正在整理推文内容和图片…</p>
             </div>
             <img class="preview" alt="生成的推文分享卡片预览" hidden>
+            <div class="error" hidden></div>
           </div>
           <footer class="footer">
             <p class="status" role="status" aria-live="polite">图片只在当前浏览器中生成，不会上传。</p>
@@ -1856,6 +1900,8 @@
 
     const backdrop = shadow.querySelector('.backdrop');
     const closeButton = shadow.querySelector('.close');
+    const themeButton = shadow.querySelector('.theme');
+    const errorBox = shadow.querySelector('.error');
     const loading = shadow.querySelector('.loading');
     const preview = shadow.querySelector('.preview');
     const status = shadow.querySelector('.status');
@@ -1864,15 +1910,16 @@
     let previewUrl = '';
     let pngBlob = null;
     let closed = false;
+    let renderAbort;
 
     function close() {
       if (closed) return;
       closed = true;
+      renderAbort?.abort();
       document.removeEventListener('keydown', onKeyDown, true);
       if (previewUrl) global.URL.revokeObjectURL(previewUrl);
       host.remove();
       if (state.modalClose === close) state.modalClose = null;
-      options.onClose?.();
     }
 
     function onKeyDown(event) {
@@ -1887,22 +1934,30 @@
       if (event.target === backdrop) close();
     });
     closeButton.addEventListener('click', close);
+    themeButton.addEventListener('click', () => {
+      theme = theme === 'dark' ? 'light' : 'dark';
+      try { global.localStorage.setItem(themeKey, theme); } catch (_) { /* Keep the current preview. */ }
+      void renderPreview();
+    });
     document.addEventListener('keydown', onKeyDown, true);
     state.modalClose = close;
 
     copyButton.addEventListener('click', async () => {
       if (!pngBlob) return;
+      const copied = pngBlob;
       copyButton.disabled = true;
       copyButton.textContent = '正在复制…';
       try {
-        await copyPngBlob(pngBlob);
+        await copyPngBlob(copied);
+        if (pngBlob !== copied) return;
         copyButton.textContent = '已复制 ✓';
         status.textContent = '分享图已复制，可以直接粘贴到聊天或文档中。';
       } catch (error) {
+        if (pngBlob !== copied) return;
         copyButton.textContent = '复制图片';
         status.textContent = `${error?.message || '复制失败'}，请使用“下载 PNG”。`;
       } finally {
-        copyButton.disabled = false;
+        if (pngBlob === copied) copyButton.disabled = false;
       }
     });
 
@@ -1914,16 +1969,34 @@
 
     global.setTimeout(() => closeButton.focus(), 0);
 
-    return {
-      close,
-      setError(message) {
-        if (closed) return;
-        loading.innerHTML = `<div class="error"></div>`;
-        loading.querySelector('.error').textContent = message;
-        status.textContent = '没有生成图片，请关闭后重试。';
-      },
-      setReady(blob) {
-        if (closed) return;
+    function setError(message) {
+      loading.hidden = true;
+      errorBox.hidden = false;
+      errorBox.textContent = message;
+      status.textContent = '没有生成图片，请关闭后重试。';
+    }
+
+    async function renderPreview() {
+      renderAbort?.abort();
+      renderAbort = new global.AbortController();
+      const { signal } = renderAbort;
+      themeButton.setAttribute('aria-pressed', String(theme === 'dark'));
+      const palette = getCardTheme(theme);
+      shadow.querySelector('.preview-shell').style.background = palette.outerBg;
+      loading.style.color = palette.secondaryText;
+      if (previewUrl) global.URL.revokeObjectURL(previewUrl);
+      previewUrl = '';
+      pngBlob = null;
+      preview.hidden = errorBox.hidden = true;
+      loading.hidden = false;
+      copyButton.disabled = downloadButton.disabled = true;
+      copyButton.textContent = '复制图片';
+      status.textContent = '图片只在当前浏览器中生成，不会上传。';
+      try {
+        const canvas = await renderShareCard(tweet, { signal, theme });
+        throwIfAborted(signal);
+        const blob = await canvasToPngBlob(canvas);
+        throwIfAborted(signal);
         pngBlob = blob;
         previewUrl = global.URL.createObjectURL(blob);
         preview.src = previewUrl;
@@ -1934,43 +2007,23 @@
         if (!global.navigator?.clipboard?.write || typeof global.ClipboardItem !== 'function') {
           copyButton.disabled = true;
           status.textContent = '当前浏览器不支持直接复制图片，可以下载 PNG。';
-        } else {
-          status.textContent = '图片只在当前浏览器中生成，不会上传。';
         }
-      },
-    };
-  }
-
-  async function openShareCard(article) {
-    document.dispatchEvent(new global.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    state.renderAbort?.abort();
-    const renderAbort = new global.AbortController();
-    state.renderAbort = renderAbort;
-    const tweet = extractTweetData(article);
-    const modal = createShareCardModal(tweet, {
-      onClose: () => renderAbort.abort(),
-    });
+      } catch (error) {
+        if (!signal.aborted) setError(`生成分享图失败：${error?.message || '未知错误'}`);
+      }
+    }
 
     if (!(tweet.authorName || tweet.handle) || !(tweet.text || tweet.mediaUrls.length)) {
-      modal.setError('没有从当前推文读取到足够内容。X 可能刚更新了页面结构，请刷新后重试。');
-      renderAbort.abort();
-      if (state.renderAbort === renderAbort) state.renderAbort = null;
+      themeButton.disabled = true;
+      setError('没有从当前推文读取到足够内容。X 可能刚更新了页面结构，请刷新后重试。');
       return;
     }
+    void renderPreview();
+  }
 
-    try {
-      const canvas = await renderShareCard(tweet, { signal: renderAbort.signal });
-      throwIfAborted(renderAbort.signal);
-      const blob = await canvasToPngBlob(canvas);
-      throwIfAborted(renderAbort.signal);
-      modal.setReady(blob);
-    } catch (error) {
-      if (error?.name !== 'AbortError') {
-        modal.setError(`生成分享图失败：${error?.message || '未知错误'}`);
-      }
-    } finally {
-      if (state.renderAbort === renderAbort) state.renderAbort = null;
-    }
+  function openShareCard(article) {
+    document.dispatchEvent(new global.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    createShareCardModal(extractTweetData(article));
   }
 
   function replaceMenuItemLabel(action, label) {

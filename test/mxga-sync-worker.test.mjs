@@ -180,3 +180,35 @@ test('real client synchronizer and Worker round-trip rules and cobalt on two dev
   assert.deepEqual(a.store['mxga:cobalt:v1'],{endpoint:'',apiKey:''});
   assert.ok(calls.every(call=>call.authorized && call.path==='/v2/snapshot'));
 });
+
+test('client removes oversized keywords and tombstones before retrying a Worker snapshot', async () => {
+  const { createRequire } = await import('node:module');
+  const core = createRequire(import.meta.url)('../scripts/make-x-great-again.user.js');
+  const env = { DB: new FakeD1(schema), SYNC_TOKEN: 'write-token-long-enough-for-tests' };
+  const headers = { authorization: `Bearer ${env.SYNC_TOKEN}` };
+  const valid = 'x'.repeat(240);
+  const oversized = valid + 'x';
+  const document = core.reconcileFilterDocument(null, { blockedKeywords: [valid] }, { deviceId: 'device-local' });
+  const event = document.items['keyword:' + valid];
+  for (const bad of [
+    { ...event, key: oversized, value: oversized },
+    { ...event, key: 'short', value: oversized },
+    { ...event, key: oversized, value: null, deleted: true },
+  ]) {
+    const poisoned = { ...document, items: { ...document.items, ['keyword:' + bad.key]: bad } };
+    const rejected = await call(env, '/v2/snapshot', { headers, body: { baseRevision: 0, document: poisoned } });
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(core.normalizeFilterDocument(poisoned), document);
+    assert.deepEqual(core.reconcileFilterDocument(poisoned, { blockedKeywords: [valid, oversized] },
+      { deviceId: 'device-local' }), document);
+  }
+  const poisoned = { ...document, items: { ...document.items,
+    'keyword:short': { ...event, key: 'short', value: oversized, deleted: true },
+  } };
+  const sync = core.createFilterSynchronizer({
+    endpoint: 'https://mxga-sync.example.test',
+    requestJson: (options) => call(env, '/v2/snapshot', options),
+  });
+  await sync.sync({ token: env.SYNC_TOKEN, document: poisoned });
+  assert.deepEqual((await call(env, '/v2/snapshot', { headers })).body, { document, revision: 1 });
+});

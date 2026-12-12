@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Telegram WebK Media Downloader
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.2.1
+// @version      0.2.2
 // @description  Download Telegram WebK media into a user-selected local directory.
 // @author       kyangc
 // @license      MIT
@@ -512,6 +512,7 @@
 
   function shouldSkipExistingFile(existingFile, expectedSize) {
     if (!existingFile) return { skip: false, reason: "missing" };
+    if (!(existingFile.size > 0)) return { skip: false, reason: "empty-existing" };
     if (typeof expectedSize !== "number" || expectedSize <= 0) {
       return { skip: true, reason: "exists-size-unknown" };
     }
@@ -937,6 +938,11 @@
     });
   }
 
+  function summarizeCompletedJob(job) {
+    const { jobId, source, chatInfo, createdAt, status, counters, errors } = job;
+    return { jobId, source, chatInfo, createdAt, status, counters, errors, itemCount: job.items.length };
+  }
+
   function startDownloadWorker({ restartIfStopping = false } = {}) {
     if (state.downloadQueue.workerPromise) {
       if (restartIfStopping && state.downloadQueue.stopAfterCurrentItem) {
@@ -975,7 +981,9 @@
             log("Download worker job failed unexpectedly.", { error: message });
             stopWorker = true;
           } finally {
-            state.downloadQueue.completedJobs.push(job);
+            const { completedJobs } = state.downloadQueue;
+            completedJobs.push(summarizeCompletedJob(job));
+            if (completedJobs.length > 50) completedJobs.splice(0, completedJobs.length - 50);
             state.downloadQueue.activeJob = null;
             updateDownloadActionAvailability();
           }
@@ -1699,7 +1707,8 @@
     }
     state.currentChat = nextChat;
     const chat = document.querySelector("#tg-wmk-chat");
-    if (chat) chat.textContent = `Chat: ${state.currentChat.chatTitle}`;
+    const nextLabel = `Chat: ${state.currentChat.chatTitle}`;
+    if (chat && chat.textContent !== nextLabel) chat.textContent = nextLabel;
   }
 
   function captureChatSnapshot() {
@@ -1823,6 +1832,31 @@
     );
   }
 
+  async function resolveMessagesDirectly(mids) {
+    const chat = unsafeWindow.appImManager?.chat;
+    if (!chat) return [];
+    const messages = [];
+    for (const mid of mids) {
+      const id = Number(mid);
+      const messageId = Number.isSafeInteger(id) ? id : mid;
+      let message;
+      try {
+        message = await chat.getMessage?.(messageId);
+      } catch {
+        // WebK may only expose the peer-based lookup.
+      }
+      if (!messageMatchesMid(message, mid) && chat.peerId != null) {
+        try {
+          message = await chat.managers?.appMessagesManager?.getMessageByPeer?.(chat.peerId, messageId);
+        } catch {
+          // Leave unresolved messages for selection.
+        }
+      }
+      if (messageMatchesMid(message, mid)) messages.push(message);
+    }
+    return messages;
+  }
+
   async function resolveMessagesFromBubble(bubble, mids = collectMessageIdsFromBubble(bubble)) {
     const expectedMids = [];
     for (const mid of mids || []) {
@@ -1830,6 +1864,15 @@
       if (value && !expectedMids.includes(value)) expectedMids.push(value);
     }
     if (!expectedMids.length) return [];
+    const direct = await resolveMessagesDirectly(expectedMids);
+    if (direct.length === expectedMids.length) return direct;
+    const resolvedMids = new Set(direct.map(getMessageMid));
+    const missing = expectedMids.filter((mid) => !resolvedMids.has(mid));
+    const selected = await resolveMessagesBySelection(bubble, missing);
+    return filterMessagesByMids([...direct, ...selected], expectedMids);
+  }
+
+  async function resolveMessagesBySelection(bubble, expectedMids) {
     const selected = await readSelectedMessages();
     const alreadySelected = filterMessagesByMids(selected, expectedMids);
     if (alreadySelected.length === expectedMids.length) return alreadySelected;
@@ -1842,7 +1885,7 @@
       const messages = await readSelectedMessages();
       const resolved = filterMessagesByMids(messages, expectedMids);
       temporarySelected = resolved.length > alreadySelected.length || (resolved.length > 0 && alreadySelected.length === 0);
-      return resolved.length ? resolved : alreadySelected;
+      return filterMessagesByMids([...alreadySelected, ...resolved], expectedMids);
     } finally {
       let shouldDeselect = temporarySelected;
       if (!shouldDeselect) {
@@ -1942,7 +1985,7 @@
     return { item, planned, existing, skipDecision };
   }
 
-  function itemToManifestRecord(item, planned, status, errorMessage = "") {
+  function itemToManifestRecord(item, planned, status, errorMessage = "", { writtenSize = 0 } = {}) {
     const sentAt = coerceDate(item.sentAt);
     return {
       mid: item.mid,
@@ -1951,7 +1994,8 @@
       type: item.type,
       sentAt: sentAt ? sentAt.toISOString() : "",
       relativePath: planned.relativePath,
-      size: item.size || 0,
+      size: writtenSize,
+      expectedSize: item.size || 0,
       status,
       error: errorMessage,
     };
@@ -2148,6 +2192,14 @@
     mirrorDownloadJobCounters(job);
     const reportChatDirName = reportChatDirNameForRun(job.items, job.chatInfo);
     const manifestRecords = [];
+    let flushedCount = 0;
+    async function flushManifest() {
+      if (flushedCount === manifestRecords.length) return;
+      const pendingManifestBatch = manifestRecords.slice(flushedCount);
+      await storage.upsertManifest(reportChatDirName, pendingManifestBatch);
+      flushedCount = manifestRecords.length;
+    }
+
     let persistenceFailed = false;
     recordDebugEvent("queue-job-start", {
       jobId: job.jobId,
@@ -2167,16 +2219,24 @@
           if (prepared.skipDecision.skip) {
             job.counters.skipped += 1;
             mirrorDownloadJobCounters(job);
-            manifestRecords.push(itemToManifestRecord(item, prepared.planned, "skipped"));
+            manifestRecords.push(itemToManifestRecord(item, prepared.planned, "skipped", "", {
+              writtenSize: prepared.existing.size,
+            }));
             itemStatus = `Skipped ${prepared.planned.fileName}`;
             continue;
           }
           updatePanelStatus(`Downloading ${prepared.planned.fileName}`);
           const blob = await downloadItemBlob(item);
-          await storage.writePlannedFile(prepared.planned, blob);
+          if (!blob || !(blob.size > 0)) throw new Error("Downloaded media is empty.");
+          if (item.source === "document" && Number.isFinite(item.size) && item.size > 0 && blob.size !== item.size) {
+            throw new Error("Downloaded size mismatch.");
+          }
+          const writtenFile = await storage.writePlannedFile(prepared.planned, blob);
           job.counters.downloaded += 1;
           mirrorDownloadJobCounters(job);
-          manifestRecords.push(itemToManifestRecord(item, prepared.planned, "downloaded"));
+          manifestRecords.push(itemToManifestRecord(item, prepared.planned, "downloaded", "", {
+            writtenSize: writtenFile?.size ?? blob.size,
+          }));
           itemStatus = `Downloaded ${prepared.planned.fileName}`;
         } catch (error) {
           if (error.code === "unsupported-media") job.counters.unsupported += 1;
@@ -2191,13 +2251,19 @@
           itemStatus = message;
         } finally {
           updatePanelStatus(itemStatus);
+          if (manifestRecords.length % 20 === 0) {
+            try {
+              await flushManifest();
+            } catch (error) {
+              log("Manifest write failed. Will retry.", error);
+            }
+          }
         }
       }
       try {
-        if (manifestRecords.length) {
-          await storage.upsertManifest(reportChatDirName, manifestRecords);
-        }
-        await storage.writeJson(reportChatDirName, "_download-report.json", {
+        await flushManifest();
+        const reportName = job.source === "batch" ? "_download-report.json" : "_last-single-report.json";
+        await storage.writeJson(reportChatDirName, reportName, {
           createdAt: new Date().toISOString(),
           jobId: job.jobId,
           source: job.source,
@@ -2301,20 +2367,38 @@
   }
 
   function startHoverObserver() {
-    scanVisibleBubblesForHoverButtons();
-    const observer = new MutationObserver((mutations) => {
+    const panel = document.querySelector("#tg-wmk-panel");
+    const outsidePanel = ({ target }) => !(panel && (target === panel || panel.contains?.(target)));
+    const options = { childList: true, subtree: true };
+    function observeColumn(column) {
       updateCurrentChat();
-      mutations.forEach((mutation) => {
-        mutation.addedNodes.forEach(scanNodeForHoverButtons);
+      scanVisibleBubblesForHoverButtons();
+      const observer = new MutationObserver((mutations) => {
+        const changes = mutations.filter(outsidePanel);
+        if (!changes.length) return;
+        updateCurrentChat();
+        changes.forEach((mutation) => mutation.addedNodes.forEach(scanNodeForHoverButtons));
       });
+      observer.observe(column, options);
+    }
+
+    const column = document.querySelector(SELECTORS.columnCenter);
+    if (column) return observeColumn(column);
+    const bootstrap = new MutationObserver((mutations) => {
+      if (!mutations.some(outsidePanel)) return;
+      const mounted = document.querySelector(SELECTORS.columnCenter);
+      if (!mounted) return;
+      bootstrap.disconnect();
+      observeColumn(mounted);
     });
-    const root = document.querySelector(SELECTORS.columnCenter) || document.body;
-    observer.observe(root, { childList: true, subtree: true });
+    bootstrap.observe(document.body, options);
   }
 
   async function collectVisibleMessages(seen, chatSnapshot) {
     if (chatSnapshot) assertChatSnapshot(chatSnapshot);
+    const nonMediaSeen = (seen.__nonMediaMids ??= new Set());
     const cutoffDate = dateInputToCutoffDate(state.dateCutoff);
+    let probeTextDate = Boolean(cutoffDate);
     const messages = [];
     let reachedCutoff = false;
     const root = document.querySelector(SELECTORS.columnCenter) || document;
@@ -2323,18 +2407,31 @@
       if (state.scan.stopped) break;
       if (chatSnapshot) assertChatSnapshot(chatSnapshot);
       const mids = collectMessageIdsFromBubble(bubble);
-      const unseenMids = mids.filter((mid) => !seen.has(mid));
-      if (!unseenMids.length) {
+      const downloadable = bubbleLooksDownloadable(bubble);
+      const pendingMids = mids.filter((mid) => !seen.has(mid) || (downloadable && nonMediaSeen.has(mid)));
+      if (!pendingMids.length) {
         attachHoverButton(bubble);
         continue;
       }
-      unseenMids.forEach((mid) => seen.add(mid));
-      state.counters.scanned += unseenMids.length;
+      for (const mid of pendingMids) {
+        if (!seen.has(mid)) state.counters.scanned += 1;
+        seen.add(mid);
+        if (downloadable) nonMediaSeen.delete(mid);
+        else nonMediaSeen.add(mid);
+      }
       state.scan.counters.scanned = state.counters.scanned;
-      const resolvedMessages = await resolveMessagesFromBubble(bubble, unseenMids);
+      if (!downloadable) {
+        if (!probeTextDate) continue;
+        probeTextDate = false;
+      }
+      const resolvedMessages = await resolveMessagesFromBubble(bubble, pendingMids);
       if (chatSnapshot) assertChatSnapshot(chatSnapshot);
       if (state.scan.stopped) break;
       if (resolvedMessages.length) {
+        if (!downloadable) resolvedMessages.forEach((message) => nonMediaSeen.delete(getMessageMid(message)));
+        if (probeTextDate && resolvedMessages.some((message) => messageDateToDate(message.date))) {
+          probeTextDate = false;
+        }
         const split = splitMessagesByDateCutoff(resolvedMessages, cutoffDate);
         messages.push(...split.messages);
         reachedCutoff = reachedCutoff || split.reachedCutoff;
@@ -2475,6 +2572,7 @@
     extractMediaItems,
     collectVisibleMessages,
     collectMessageIdsFromBubble,
+    resolveMessagesDirectly,
     resolveMessagesFromBubble,
     scanMadeProgress,
     hasEnabledMediaFilter,
@@ -2497,6 +2595,7 @@
     __beginLegacyScanTaskForTest: beginLegacyScanTask,
     __clearLegacyScanTaskForTest: clearLegacyScanTask,
     __setStorageForTest: setStorageForTest,
+    startHoverObserver,
     attachHoverButton,
     computeHoverButtonPosition,
     findHoverButtonAnchor,

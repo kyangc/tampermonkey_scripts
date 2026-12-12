@@ -234,8 +234,9 @@ function normalizeVmValue(value) {
   return value;
 }
 
-function loadTestApi({ testMode = true, pageTestMode = testMode } = {}) {
-  const scriptPath = path.join(__dirname, "..", "scripts", "telegram-webk-media-downloader.user.js");
+const scriptPath = path.join(__dirname, "..", "scripts", "telegram-webk-media-downloader.user.js");
+
+function loadTestApi({ testMode = true, pageTestMode = testMode, globals = {} } = {}) {
   const code = fs.readFileSync(scriptPath, "utf8");
   const FileCtor =
     typeof File === "undefined"
@@ -314,6 +315,7 @@ function loadTestApi({ testMode = true, pageTestMode = testMode } = {}) {
     URL: unsafeWindow.URL,
     fetch: unsafeWindow.fetch,
     __TG_WEBK_MEDIA_DOWNLOADER_TEST_MODE__: testMode,
+    ...globals,
   };
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox, { filename: scriptPath });
@@ -338,6 +340,11 @@ function loadTestApi({ testMode = true, pageTestMode = testMode } = {}) {
   proxiedApi.__unsafeWindow = unsafeWindow;
   return proxiedApi;
 }
+
+test("downloader publishes version 0.2.2 with debug API 11", () => {
+  assert.match(fs.readFileSync(scriptPath, "utf8"), /^\/\/ @version\s+0\.2\.2$/m);
+  assert.equal(loadTestApi().debugApiVersion, 11);
+});
 
 test("production runtime exposes diagnostics without exposing test controls", () => {
   const { __unsafeWindow } = loadTestApi({ testMode: false, pageTestMode: true });
@@ -982,6 +989,79 @@ test("attachHoverButton anchors the download button to downloadable bubbles", ()
   assert.equal(bubble.classList.contains("tg-wmk-hover-anchor"), true);
 });
 
+function loadHoverObserverTest() {
+  const observers = [];
+  class MutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      observers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+    }
+    disconnect() {
+      this.target = null;
+    }
+  }
+  const api = loadTestApi({ globals: { MutationObserver, Element: Object } });
+  api.createPanel();
+  return { api, observers, document: api.__unsafeWindow.document };
+}
+
+test("hover bootstrap ignores panel and body churn, then disconnects and scans the mounted column", () => {
+  const { api, observers, document } = loadHoverObserverTest();
+  const panel = document.querySelector("#tg-wmk-panel");
+  const chat = document.querySelector("#tg-wmk-chat");
+  panel.contains = (target) => target === chat;
+  let label = chat.textContent;
+  let writes = 0;
+  Object.defineProperty(chat, "textContent", {
+    get: () => label,
+    set(value) {
+      writes++;
+      label = value;
+    },
+  });
+
+  api.startHoverObserver();
+  const [bootstrap] = observers;
+  assert.equal(bootstrap.target, document.body);
+  const unrelated = createDownloadableBubble("1");
+  for (const target of [panel, chat, document.body]) {
+    bootstrap.callback([{ target, addedNodes: [unrelated] }]);
+  }
+  assert.equal(writes, 0);
+  assert.equal(unrelated.dataset.tgWmkHoverAttached, undefined);
+
+  const column = document.body.appendChild(createFakeElement());
+  column.id = "column-center";
+  const initial = column.appendChild(createDownloadableBubble("2"));
+  bootstrap.callback([{ target: document.body, addedNodes: [column] }]);
+  assert.equal(bootstrap.target, null);
+  assert.equal(observers[1].target, column);
+  assert.equal(initial.dataset.tgWmkHoverAttached, "1");
+  assert.equal(label, "Chat: telegram_chat");
+  assert.equal(writes, 1);
+
+  const next = column.appendChild(createDownloadableBubble("3"));
+  observers[1].callback([
+    { target: chat, addedNodes: [unrelated] },
+    { target: column, addedNodes: [next] },
+  ]);
+  assert.equal(unrelated.dataset.tgWmkHoverAttached, undefined);
+  assert.equal(next.dataset.tgWmkHoverAttached, "1");
+  assert.equal(writes, 1);
+});
+
+test("hover observer starts on an existing center column without observing the body", () => {
+  const { api, observers, document } = loadHoverObserverTest();
+  const column = document.body.appendChild(createFakeElement());
+  column.id = "column-center";
+  api.startHoverObserver();
+  assert.equal(observers.length, 1);
+  assert.equal(observers[0].target, column);
+});
+
 test("collectMessageIdsFromBubble includes nested album item mids once", () => {
   const api = loadTestApi();
   const bubble = createFakeElement("div");
@@ -996,6 +1076,65 @@ test("collectMessageIdsFromBubble includes nested album item mids once", () => {
     selector === "[data-mid]" ? [firstAlbumItem, secondAlbumItem, duplicateSecondAlbumItem] : [];
 
   assert.deepEqual(api.collectMessageIdsFromBubble(bubble), ["10", "11"]);
+});
+
+test("direct chat and peer lookups resolve an album without selection or timers", async () => {
+  const api = loadTestApi({ globals: { setTimeout: () => assert.fail("unexpected timer") } });
+  const peerCalls = [];
+  api.__unsafeWindow.appImManager = {
+    chat: {
+      peerId: -7,
+      getMessage(mid) {
+        if (mid === 10) return { mid };
+        throw new Error("not cached");
+      },
+      managers: { appMessagesManager: {
+        async getMessageByPeer(peerId, mid) {
+          peerCalls.push([peerId, mid]);
+          return { mid };
+        },
+      } },
+      selection: { getSelectedMessages: () => assert.fail("unexpected selection") },
+    },
+  };
+
+  const messages = await api.resolveMessagesFromBubble(createFakeElement(), ["11", "10"]);
+  assert.deepEqual(Array.from(messages, (message) => message.mid), [11, 10]);
+  assert.deepEqual(peerCalls, [[-7, 11]]);
+  assert.equal((await api.resolveMessagesDirectly(["10"]))[0].mid, 10);
+});
+
+test("selection fills only missing album mids after a mismatched lookup and peer rejection", async () => {
+  const delays = [];
+  const api = loadTestApi({ globals: {
+    MouseEvent: class {
+      constructor(type) { this.type = type; }
+    },
+    setTimeout(callback, ms) {
+      delays.push(ms);
+      callback();
+    },
+  } });
+  const bubble = createFakeElement();
+  const target = bubble.appendChild(createFakeElement());
+  target.className = "time";
+  let clicks = 0;
+  target.addEventListener("click", () => clicks++);
+  const direct = { mid: 11 };
+  api.__unsafeWindow.appImManager = {
+    chat: {
+      peerId: 7,
+      getMessage: async () => direct,
+      managers: { appMessagesManager: { getMessageByPeer: async () => { throw new Error("unavailable"); } } },
+      selection: { getSelectedMessages: () => clicks ? [{ mid: 11 }, { mid: 10 }, { mid: 99 }] : [] },
+    },
+  };
+
+  const messages = await api.resolveMessagesFromBubble(bubble, ["10", "11"]);
+  assert.deepEqual(Array.from(messages, (message) => message.mid), [10, 11]);
+  assert.equal(messages[1], direct);
+  assert.deepEqual(delays, [250]);
+  assert.equal(clicks, 2);
 });
 
 test("resolveMessagesFromBubble returns every selected album message in DOM order", async () => {
@@ -1020,6 +1159,83 @@ test("resolveMessagesFromBubble returns every selected album message in DOM orde
   const messages = await api.resolveMessagesFromBubble(bubble);
 
   assert.deepEqual(Array.from(messages, (message) => message.mid), ["10", "11"]);
+});
+
+test("batch scan counts text bubbles without lookups and probes at most one for a date cutoff", async () => {
+  const api = loadTestApi();
+  api.createPanel();
+  const { document } = api.__unsafeWindow;
+  const column = document.body.appendChild(createFakeElement());
+  column.id = "column-center";
+  for (let i = 1; i <= 20; i++) {
+    const text = column.appendChild(createFakeElement());
+    text.className = "bubble";
+    text.dataset.mid = String(i);
+  }
+  column.appendChild(createDownloadableBubble("21"));
+  const lookups = [];
+  api.__unsafeWindow.appImManager = {
+    chat: {
+      getMessage(mid) {
+        lookups.push(mid);
+        return { mid, date: new Date(2026, 0, mid) };
+      },
+      selection: { getSelectedMessages: () => assert.fail("unexpected selection") },
+    },
+  };
+
+  const seen = new Set();
+  const visible = await api.collectVisibleMessages(seen);
+  assert.deepEqual(lookups, [21]);
+  assert.deepEqual(Array.from(visible.messages, (message) => message.mid), [21]);
+  assert.equal(seen.size, 21);
+  assert.equal(api.__getStateForTest().scan.counters.scanned, 21);
+
+  const input = document.querySelector("#tg-wmk-before-date");
+  input.value = "2026-01-10";
+  await input.dispatchEvent({ type: "change" });
+  lookups.length = 0;
+  const limited = await api.collectVisibleMessages(new Set());
+  assert.deepEqual(lookups, [1, 21]);
+  assert.equal(limited.reachedCutoff, true);
+  assert.deepEqual(Array.from(limited.messages, (message) => message.mid), [21]);
+
+  column.prepend(createDownloadableBubble("22"));
+  lookups.length = 0;
+  await api.collectVisibleMessages(new Set());
+  assert.deepEqual(lookups, [22, 21]);
+});
+
+test("batch scan resolves late-rendered media once without counting the bubble twice", async () => {
+  const api = loadTestApi();
+  const column = api.__unsafeWindow.document.body.appendChild(createFakeElement());
+  column.id = "column-center";
+  const bubble = column.appendChild(createFakeElement());
+  bubble.className = "bubble";
+  bubble.setAttribute("data-mid", "77");
+  const lookups = [];
+  api.__unsafeWindow.appImManager = {
+    chat: {
+      getMessage(mid) {
+        lookups.push(mid);
+        return { mid, media: { photo: { id: "photo-77" } } };
+      },
+    },
+  };
+
+  const seen = new Set();
+  const first = await api.collectVisibleMessages(seen, null);
+  assert.equal(first.messages.length, 0);
+  assert.equal(seen.has("77"), true);
+  assert.deepEqual(lookups, []);
+
+  bubble.appendChild(createFakeElement()).className = "media-container";
+  const second = await api.collectVisibleMessages(seen, null);
+  assert.deepEqual(Array.from(second.messages, (message) => message.mid), [77]);
+  const third = await api.collectVisibleMessages(seen, null);
+  assert.equal(third.messages.length, 0);
+  assert.deepEqual(lookups, [77]);
+  assert.equal(api.__getStateForTest().scan.counters.scanned, 1);
 });
 
 test("collectVisibleMessages reads scan stopped state instead of legacy stopped state", async () => {
@@ -1454,6 +1670,9 @@ test("planMediaPath preserves zero-based grouped indices", () => {
 test("shouldSkipExistingFile follows filename and size rules", () => {
   const api = loadTestApi();
   assert.deepEqual(api.shouldSkipExistingFile(null, 123), { skip: false, reason: "missing" });
+  assert.deepEqual(api.shouldSkipExistingFile({ size: 0 }, undefined), { skip: false, reason: "empty-existing" });
+  assert.deepEqual(api.shouldSkipExistingFile({ size: 0 }, 123), { skip: false, reason: "empty-existing" });
+  assert.deepEqual(api.shouldSkipExistingFile({}, 0), { skip: false, reason: "empty-existing" });
   assert.deepEqual(api.shouldSkipExistingFile({ size: 123 }, 123), { skip: true, reason: "size-match" });
   assert.deepEqual(api.shouldSkipExistingFile({ size: 123 }, undefined), { skip: true, reason: "exists-size-unknown" });
   assert.deepEqual(api.shouldSkipExistingFile({ size: 100 }, 123), { skip: false, reason: "size-mismatch" });
@@ -1695,6 +1914,85 @@ test("runDownloadJob writes files using the queued item chat info", async () => 
   const chatDir = await root.getDirectoryHandle("Old Chat__peer-old-peer", { create: false });
   const imagesDir = await chatDir.getDirectoryHandle("images", { create: false });
   assert.equal(imagesDir.children.size, 1);
+});
+
+test("empty media and truncated documents fail before writing while nonempty photos use actual sizes", async () => {
+  const api = loadTestApi();
+  const storage = new api.StorageManager(new api.FakeDirectoryHandle("root"));
+  const writes = [];
+  storage.writePlannedFile = async (planned, blob) => {
+    writes.push(planned.fileName);
+    return writes.length === 1 ? { size: 7 } : undefined;
+  };
+  api.__unsafeWindow.appDownloadManager = {
+    downloadMedia: ({ media }) => new Blob([media.bytes]),
+  };
+  const job = api.createDownloadJob({
+    items: [
+      { mid: "1", type: "image", source: "photo", media: { _: "photo", bytes: "" } },
+      { mid: "2", type: "video", source: "document", size: 10, media: { _: "document", bytes: "short" } },
+      { mid: "3", type: "image", source: "photo", size: 99, media: { _: "photo", bytes: "photo" } },
+      { mid: "4", type: "image", source: "photo", media: { _: "photo", bytes: "jpeg" } },
+    ],
+  });
+
+  await api.runDownloadJob(job, storage);
+
+  assert.equal(job.status, "completed-with-errors");
+  assert.deepEqual(job.errors, ["Downloaded media is empty.", "Downloaded size mismatch."]);
+  assert.deepEqual(writes, job.items.slice(2).map((item) => api.planMediaPath(item).fileName));
+  const dir = api.planMediaPath(job.items[0]).chatDirName;
+  const manifest = await storage.readJson(dir, "_manifest.json");
+  assert.deepEqual(Array.from(manifest.items, ({ status, size, expectedSize }) => [status, size, expectedSize]), [
+    ["failed", 0, 0],
+    ["failed", 0, 10],
+    ["downloaded", 7, 99],
+    ["downloaded", 4, 0],
+  ]);
+});
+
+test("runDownloadJob persists every 20 processed items and the remainder while retaining the full report", async () => {
+  const api = loadTestApi();
+  const items = Array.from({ length: 41 }, (_, i) => ({ mid: String(i + 1), type: "image" }));
+  const job = api.createDownloadJob({ items });
+  const batches = [];
+  let processed = 0;
+  let report;
+  await api.runDownloadJob(job, {
+    async getExistingFile() {
+      processed++;
+      return processed === 40 ? null : { size: 5 };
+    },
+    async upsertManifest(dir, records) {
+      batches.push([processed, records]);
+    },
+    async writeJson(dir, name, value) {
+      report = value;
+    },
+  });
+
+  assert.deepEqual(batches.map(([count, records]) => [count, records.length]), [[20, 20], [40, 20], [41, 1]]);
+  assert.deepEqual(batches.flatMap(([, records]) => Array.from(records, (record) => record.mid)), items.map((item) => item.mid));
+  assert.equal(report.items.length, 41);
+  assert.equal(report.items[19].status, "skipped");
+  assert.equal(report.items[19].size, 5);
+  assert.equal(report.items[39].status, "unsupported-media");
+});
+
+test("a hover download preserves the batch report in the same chat", async () => {
+  const api = loadTestApi();
+  const storage = new api.StorageManager(new api.FakeDirectoryHandle("root"));
+  api.__unsafeWindow.appDownloadManager = { downloadMedia: () => new Blob(["photo"]) };
+  const items = [{ mid: "1", type: "image", source: "photo", media: { _: "photo" } }];
+  const batch = api.createDownloadJob({ source: "batch", items });
+  const hover = api.createDownloadJob({ source: "hover", items: [{ ...items[0], mid: "2" }] });
+  await api.runDownloadJob(batch, storage);
+  await api.runDownloadJob(hover, storage);
+
+  const dir = api.planMediaPath(items[0]).chatDirName;
+  assert.equal((await storage.readJson(dir, "_download-report.json")).jobId, batch.jobId);
+  assert.equal((await storage.readJson(dir, "_last-single-report.json")).jobId, hover.jobId);
+  assert.equal((await storage.readJson(dir, "_manifest.json")).items.length, 2);
 });
 
 test("runDownloadJob reports handled media failures instead of showing a clean completion", async () => {
@@ -1981,6 +2279,25 @@ test("legacy scan cleanup only clears the current owner token", () => {
   state = api.__getStateForTest();
   assert.equal(state.running, false);
   assert.equal(state.legacyTaskToken, null);
+});
+
+test("worker history retains only the latest 50 summaries without media or completion promises", async () => {
+  const api = loadTestApi();
+  api.__setStorageForTest({});
+  api.__setRunDownloadJobForTest(async (job) => {
+    job.status = "completed";
+    job.counters.downloaded = 1;
+  });
+  const jobs = Array.from({ length: 51 }, (_, i) => api.createDownloadJob({
+    items: [{ mid: String(i), type: "image", media: { _: "photo" } }],
+  }));
+  for (const job of jobs) api.enqueueDownloadJob(job, { autoStart: false });
+  await api.startDownloadWorker();
+
+  const { completedJobs } = api.__getDownloadQueueForTest();
+  assert.deepEqual(completedJobs.map((job) => job.jobId), jobs.slice(1).map((job) => job.jobId));
+  const { jobId, source, chatInfo, createdAt, status, counters, errors } = jobs.at(-1);
+  assert.deepEqual(completedJobs.at(-1), { jobId, source, chatInfo, createdAt, status, counters, errors, itemCount: 1 });
 });
 
 test("startDownloadWorker fails only active job on unexpected rejection", async () => {

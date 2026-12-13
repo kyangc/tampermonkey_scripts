@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Make X Great Again (Userscript)
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.7.5
-// @description  Quick-block and sync selected phrases or users, hide spam, generate share cards, and download videos via cobalt on X.
+// @version      0.7.6
+// @description  Quick-block and sync selected phrases or users, search selected text on SimpCity, hide spam, generate share cards, and download videos via cobalt on X.
 // @author       kyangc
 // @license      AGPL-3.0-or-later
 // @source       https://github.com/foru17/make-x-great-again
@@ -37,6 +37,10 @@
   'use strict';
 
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+  const STANDALONE_HANDLE_RE = /^@([A-Za-z0-9_]{1,15})$/;
+  const SIMPCITY_SEARCH_URL = 'https://simpcity.cr/search/search';
+  const EDITABLE_SELECTOR =
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
   const MAX_KEYWORD_LENGTH = 240;
   const LEGACY_KEYWORD_ERROR = '存在超过 240 字符的旧关键词，请缩短或删除后再同步。';
   const NAME_SELECTOR = '[data-testid="User-Name"], [data-testid="UserName"]';
@@ -168,6 +172,63 @@
     const rect = range.getBoundingClientRect?.();
     if (!rect) return null;
     return { keyword, rect };
+  }
+
+  function normalizeSimpcitySearchQuery(value) {
+    const normalized = normalizeKeyword(value);
+    if (!normalized || isOversizedKeyword(normalized)) return '';
+    if (STANDALONE_HANDLE_RE.test(normalized)) return normalized.slice(1);
+    return normalized;
+  }
+
+  function buildSimpcitySearchUrl(value) {
+    const query = normalizeSimpcitySearchQuery(value);
+    if (!query) return null;
+    const url = new URL(SIMPCITY_SEARCH_URL);
+    url.searchParams.set('keywords', query);
+    return url.toString();
+  }
+
+  function isEditableSelectionNode(node) {
+    const el = node?.closest ? node : node?.parentElement;
+    if (!el) return false;
+    return Boolean(el.isContentEditable || el.closest?.(EDITABLE_SELECTOR));
+  }
+
+  function getSimpcitySearchSelectionCandidate(selection, options = {}) {
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    const range = selection.getRangeAt?.(0);
+    if (!range) return null;
+    const active = options.activeElement ?? global.document?.activeElement;
+    if (
+      active &&
+      /^(?:INPUT|TEXTAREA)$/i.test(active.tagName || '') &&
+      active.selectionStart !== active.selectionEnd
+    ) {
+      return null;
+    }
+    if (isEditableSelectionNode(range.startContainer) || isEditableSelectionNode(range.endContainer)) {
+      return null;
+    }
+    const startElement = range.startContainer?.closest
+      ? range.startContainer
+      : range.startContainer?.parentElement;
+    const endElement = range.endContainer?.closest
+      ? range.endContainer
+      : range.endContainer?.parentElement;
+    if (
+      options.excludeRoot?.contains?.(range.startContainer) ||
+      options.excludeRoot?.contains?.(range.endContainer) ||
+      startElement?.closest?.('#mxga-userscript-root') ||
+      endElement?.closest?.('#mxga-userscript-root')
+    ) {
+      return null;
+    }
+    const query = normalizeSimpcitySearchQuery(selection.toString?.() || '');
+    if (!query) return null;
+    const rect = range.getBoundingClientRect?.();
+    if (!rect || (!rect.width && !rect.height)) return null;
+    return { query, rect };
   }
 
   const RESERVED_X_PATHS = new Set([
@@ -528,6 +589,7 @@
   }
 
   const core = {
+    buildSimpcitySearchUrl,
     claimRuntimeMount,
     compileBlockedKeywords,
     collectMutationScanItems,
@@ -540,6 +602,7 @@
     findBlockedKeyword,
     findBlockedKeywordInContent,
     getKeywordSelectionCandidate,
+    getSimpcitySearchSelectionCandidate,
     materializeFilterDocument,
     mergeFilterDocuments,
     normalizeFilterDocument,
@@ -547,6 +610,7 @@
     normalizeSettings,
     normalizeHandle,
     normalizeKeywords,
+    normalizeSimpcitySearchQuery,
     reconcileFilterDocument,
     STORAGE_KEYS,
     normalizeMxgaPosition,
@@ -1160,13 +1224,17 @@
         },
         onHide: hideHandle,
         onOpenUrl: (url) => openExternal(gm, url),
+        onSearchSimpcity: (query) => {
+          const url = buildSimpcitySearchUrl(query);
+          if (url) openExternal(gm, url);
+        },
         onRestore: (handle) => {
           void restoreHandle(handle);
         },
         onPositionChange: (position) => storage.set(STORAGE_KEYS.position, position),
       },
       storedPosition,
-      gm.info?.script?.version || '0.7.5',
+      gm.info?.script?.version || '0.7.6',
     );
     scanner = createScanner(state, ui);
     render();
@@ -1174,11 +1242,21 @@
 
     let selectionTimer = 0;
     function captureKeywordSelection() {
-      if (!state.settings.enabled) {
+      const blockCandidate = state.settings.enabled
+        ? getKeywordSelectionCandidate(global.getSelection())
+        : null;
+      const searchCandidate = getSimpcitySearchSelectionCandidate(global.getSelection(), {
+        excludeRoot: ui.host,
+      });
+      if (!blockCandidate && !searchCandidate) {
         ui.hideSelectionToolbar();
         return;
       }
-      ui.showSelectionToolbar(getKeywordSelectionCandidate(global.getSelection()));
+      ui.showSelectionToolbar({
+        keyword: blockCandidate?.keyword || '',
+        searchQuery: searchCandidate?.query || '',
+        rect: blockCandidate?.rect || searchCandidate?.rect,
+      });
     }
     function scheduleSelectionCapture(delay = 0) {
       global.clearTimeout(selectionTimer);
@@ -1284,7 +1362,7 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
       details{border-bottom:1px solid var(--line);padding:12px 0}summary{cursor:pointer;font-weight:600;font-size:13px}.sync-status{color:var(--muted);font-size:12px;margin:8px 0}.sync-error{color:var(--danger);font-size:12px;overflow-wrap:anywhere}
       .settings-row{padding:16px 0;border-bottom:1px solid var(--line)}.settings-row .help{margin:6px 0 10px}.links{display:flex;gap:12px;margin-top:20px;font-size:11px;color:var(--muted)}.link-button{border:0;background:none;color:var(--accent);padding:0;font-size:11px}
       .avatar-block{position:fixed;z-index:2147483005;display:grid;place-items:center;width:26px;height:26px;padding:0;border:1px solid var(--danger);border-radius:50%;background:var(--bg);color:var(--danger)}.avatar-block svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8}
-      .selection-toolbar{position:fixed;z-index:2147483005;transform:translateX(-50%)}.selection-toolbar button{background:var(--bg);color:var(--danger);box-shadow:0 4px 14px #14253522}
+      .selection-toolbar{position:fixed;z-index:2147483005;transform:translateX(-50%);display:inline-flex;align-items:center;gap:4px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--bg);box-shadow:0 4px 16px #14253528}.selection-toolbar button{border-color:transparent;background:transparent;padding:5px 10px;min-inline-size:24px;min-block-size:28px;white-space:nowrap}.selection-toolbar .selection-block{color:var(--danger)}.selection-toolbar .selection-search{color:var(--accent)}
       .toast{position:fixed;z-index:2147483005;bottom:24px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:16px;border:1px solid var(--line);padding:10px 16px;border-radius:10px;background:var(--bg);box-shadow:0 6px 24px #14253533;font-size:13px}.toast button{border:0;background:none;color:var(--accent)}
       @media(prefers-reduced-motion:reduce){button{transition:none}}
     </style>
@@ -1305,7 +1383,7 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
           <textarea class="keyword-editor" data-role="blocked-keywords" aria-label="关键词屏蔽列表" placeholder="每行一个关键词或完整短语" spellcheck="false"></textarea>
           <label class="enabled"><input type="checkbox" data-role="include-quoted-tweets">同时匹配引用推文正文</label>
           <div class="actions"><span class="save-state" role="status" data-role="save-state">已保存</span><button class="button primary" data-action="save-keywords">保存并应用</button></div>
-          <p class="help">也可以在推文中划选文字，点击“屏蔽”直接添加。</p>
+          <p class="help">也可以在推文中划选文字，点击“屏蔽”直接添加，或在页面划词点击“搜 SimpCity”跳转搜索。</p>
         </section>
         <section id="mxga-accounts" role="tabpanel" aria-labelledby="mxga-tab-accounts" data-page="accounts" hidden>
           <div class="section-heading"><h3>屏蔽账号</h3><span class="count" data-role="hidden-count"></span></div>
@@ -1324,13 +1402,13 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
           </details>
           <div class="settings-row"><h3>视频下载</h3><p class="help">默认打开 cobalt 网页，也可连接自建 API 自动解析并下载。</p><button class="button" data-action="configure-cobalt">视频下载设置</button></div>
           <div class="settings-row"><h3>浮窗位置</h3><p class="help">拖动 MXGA 按钮，松手后吸附到左右边缘。</p><button class="button" data-action="reset-position">重置位置</button></div>
-          <p class="privacy">启用过滤只影响页面隐藏；分享图和下载始终可用。同步不包含浏览页面或命中结果；同步内容仅凭同步密钥读取和修改。</p>
+          <p class="privacy">启用过滤只影响页面隐藏；划词搜索、分享图和下载始终可用。同步不包含浏览页面或命中结果；同步内容仅凭同步密钥读取和修改。</p>
           <div class="links"><span data-role="version"></span><button class="link-button" data-action="open-source">源码 ↗</button><button class="link-button" data-action="open-upstream">原始项目 ↗</button></div>
         </section>
       </div>
     </section>
     <button class="avatar-block" type="button" data-role="avatar-block" data-action="block-avatar" aria-label="屏蔽用户" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M6.5 6.5l11 11"></path></svg></button>
-    <section class="selection-toolbar" role="toolbar" aria-label="选中文本操作" hidden><button class="button" data-action="block-selection">屏蔽</button></section>
+    <section class="selection-toolbar" role="toolbar" aria-label="选中文本操作" focusgroup="toolbar wrap" hidden><button class="button selection-block" type="button" data-action="block-selection">屏蔽</button><button class="button selection-search" type="button" data-action="search-simpcity">搜 SimpCity</button></section>
     <div class="toast" hidden role="status" aria-live="polite"><span></span><button data-action="undo">撤销</button></div>`;
   const role = (name) => root.querySelector(`[data-role="${name}"]`);
   role('version').textContent = 'MXGA ' + version;
@@ -1355,6 +1433,7 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
   let avatarTimer = 0;
   let currentAvatar = null;
   let currentSelectionKeyword = '';
+  let currentSelectionSearchQuery = '';
   let toastTimer = 0;
   let undoHandle = '';
   const avatarContexts = new WeakMap();
@@ -1515,7 +1594,13 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
     action('sync-filters').disabled = sync.syncing;
     action('disconnect-filter-sync').disabled = sync.syncing;
     action('sync-filters').hidden = !sync.token; action('disconnect-filter-sync').hidden = !sync.token;
-    if (!view.settings.enabled) { hideAvatarBlock(); hideSelectionToolbar(); }
+    if (!view.settings.enabled) {
+      hideAvatarBlock();
+      currentSelectionKeyword = '';
+      action('block-selection').hidden = true;
+      if (!currentSelectionSearchQuery) hideSelectionToolbar();
+      else syncSelectionToolbarTabIndex();
+    }
     reportError(view.error || ''); renderAccounts();
   }
   function hideAvatarBlock() {
@@ -1539,15 +1624,65 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
   elements.avatarBlock.addEventListener('mouseenter', () => global.clearTimeout(avatarTimer));
   elements.avatarBlock.addEventListener('mouseleave', hideAvatarBlock);
   global.addEventListener('scroll', hideAvatarBlock, { capture: true, passive: true });
-  function hideSelectionToolbar() { elements.selectionToolbar.hidden = true; currentSelectionKeyword = ''; }
+  function syncSelectionToolbarTabIndex() {
+    if ('focusGroup' in (global.HTMLElement?.prototype || {})) return;
+    const buttons = [...elements.selectionToolbar.querySelectorAll('button')].filter((button) => !button.hidden);
+    buttons.forEach((button, index) => { button.tabIndex = index ? -1 : 0; });
+  }
+  if (!('focusGroup' in (global.HTMLElement?.prototype || {}))) {
+    elements.selectionToolbar.addEventListener('focusin', (event) => {
+      const buttons = [...elements.selectionToolbar.querySelectorAll('button')].filter((button) => !button.hidden);
+      if (buttons.includes(event.target)) {
+        buttons.forEach((button) => { button.tabIndex = button === event.target ? 0 : -1; });
+      }
+    });
+    elements.selectionToolbar.addEventListener('keydown', (event) => {
+      const buttons = [...elements.selectionToolbar.querySelectorAll('button')].filter((button) => !button.hidden);
+      if (!buttons.length) return;
+      const rtl = global.getComputedStyle?.(elements.selectionToolbar).direction === 'rtl';
+      const steps = { ArrowRight: rtl ? -1 : 1, ArrowLeft: rtl ? 1 : -1 };
+      let nextIndex = -1;
+      if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = buttons.length - 1;
+      else if (event.key in steps) {
+        const currentIndex = buttons.indexOf(root.activeElement);
+        const baseIndex = currentIndex === -1 ? 0 : currentIndex;
+        nextIndex = (baseIndex + steps[event.key] + buttons.length) % buttons.length;
+      }
+      if (nextIndex < 0) return;
+      event.preventDefault();
+      buttons.forEach((button, index) => { button.tabIndex = index === nextIndex ? 0 : -1; });
+      buttons[nextIndex].focus();
+    });
+  }
+  function hideSelectionToolbar() {
+    elements.selectionToolbar.hidden = true;
+    currentSelectionKeyword = '';
+    currentSelectionSearchQuery = '';
+  }
   function showSelectionToolbar(candidate) {
-    if (!candidate?.keyword || !candidate.rect) { hideSelectionToolbar(); return; }
-    currentSelectionKeyword = candidate.keyword;
+    const keyword = candidate?.keyword || '';
+    const searchQuery = candidate?.searchQuery || '';
+    if ((!keyword && !searchQuery) || !candidate?.rect || !elements.panel.hidden) {
+      hideSelectionToolbar();
+      return;
+    }
+    currentSelectionKeyword = keyword;
+    currentSelectionSearchQuery = searchQuery;
+    const blockButton = action('block-selection');
+    const searchButton = action('search-simpcity');
+    blockButton.hidden = !keyword;
+    searchButton.hidden = !searchQuery;
+    blockButton.title = keyword ? '屏蔽“' + keyword + '”' : '';
+    searchButton.title = searchQuery ? '在 SimpCity 搜索“' + searchQuery + '”' : '';
+    syncSelectionToolbarTabIndex();
     const rect = candidate.rect;
     elements.selectionToolbar.hidden = false;
-    action('block-selection').title = '屏蔽“' + candidate.keyword + '”';
-    elements.selectionToolbar.style.left = Math.max(48, Math.min(rect.left + rect.width / 2, global.innerWidth - 48)) + 'px';
-    elements.selectionToolbar.style.top = Math.max(8, Math.min(rect.top < 48 ? rect.bottom + 8 : rect.top - 40, global.innerHeight - 40)) + 'px';
+    const toolbarRect = elements.selectionToolbar.getBoundingClientRect();
+    const halfWidth = Math.max(48, Math.ceil((toolbarRect.width || 0) / 2) + 8);
+    const toolbarHeight = Math.max(36, Math.ceil(toolbarRect.height || 0));
+    elements.selectionToolbar.style.left = Math.max(halfWidth, Math.min(rect.left + rect.width / 2, global.innerWidth - halfWidth)) + 'px';
+    elements.selectionToolbar.style.top = Math.max(8, Math.min(rect.top < toolbarHeight + 8 ? rect.bottom + 8 : rect.top - toolbarHeight - 6, global.innerHeight - toolbarHeight - 8)) + 'px';
   }
   elements.selectionToolbar.addEventListener('pointerdown', (event) => event.preventDefault());
   function showUndo(handle) {
@@ -1585,6 +1720,8 @@ function createMxgaUi(global, callbacks, initialPosition, version) {
     else if (name === 'block-avatar' && currentAvatar) { const selected = currentAvatar; hideAvatarBlock(); callbacks.onHide(selected.handle); }
     else if (name === 'block-selection' && currentSelectionKeyword) {
       const keyword = currentSelectionKeyword; hideSelectionToolbar(); global.getSelection()?.removeAllRanges(); callbacks.onBlockKeyword(keyword);
+    } else if (name === 'search-simpcity' && currentSelectionSearchQuery) {
+      const query = currentSelectionSearchQuery; hideSelectionToolbar(); global.getSelection()?.removeAllRanges(); callbacks.onSearchSimpcity(query);
     } else if (name === 'undo' && undoHandle) {
       const handle = undoHandle; undoHandle = ''; global.clearTimeout(toastTimer); elements.toast.hidden = true; callbacks.onRestore(handle);
     } else if (name === 'open-source') callbacks.onOpenUrl('https://github.com/kyangc/tampermonkey_scripts');

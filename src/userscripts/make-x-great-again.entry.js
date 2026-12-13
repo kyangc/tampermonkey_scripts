@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Make X Great Again (Userscript)
 // @namespace    https://github.com/kyangc/tampermonkey_scripts
-// @version      0.7.5
-// @description  Quick-block and sync selected phrases or users, hide spam, generate share cards, and download videos via cobalt on X.
+// @version      0.7.6
+// @description  Quick-block and sync selected phrases or users, search selected text on SimpCity, hide spam, generate share cards, and download videos via cobalt on X.
 // @author       kyangc
 // @license      AGPL-3.0-or-later
 // @source       https://github.com/foru17/make-x-great-again
@@ -37,6 +37,10 @@
   'use strict';
 
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+  const STANDALONE_HANDLE_RE = /^@([A-Za-z0-9_]{1,15})$/;
+  const SIMPCITY_SEARCH_URL = 'https://simpcity.cr/search/search';
+  const EDITABLE_SELECTOR =
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
   const MAX_KEYWORD_LENGTH = 240;
   const LEGACY_KEYWORD_ERROR = '存在超过 240 字符的旧关键词，请缩短或删除后再同步。';
   const NAME_SELECTOR = '[data-testid="User-Name"], [data-testid="UserName"]';
@@ -168,6 +172,63 @@
     const rect = range.getBoundingClientRect?.();
     if (!rect) return null;
     return { keyword, rect };
+  }
+
+  function normalizeSimpcitySearchQuery(value) {
+    const normalized = normalizeKeyword(value);
+    if (!normalized || isOversizedKeyword(normalized)) return '';
+    if (STANDALONE_HANDLE_RE.test(normalized)) return normalized.slice(1);
+    return normalized;
+  }
+
+  function buildSimpcitySearchUrl(value) {
+    const query = normalizeSimpcitySearchQuery(value);
+    if (!query) return null;
+    const url = new URL(SIMPCITY_SEARCH_URL);
+    url.searchParams.set('keywords', query);
+    return url.toString();
+  }
+
+  function isEditableSelectionNode(node) {
+    const el = node?.closest ? node : node?.parentElement;
+    if (!el) return false;
+    return Boolean(el.isContentEditable || el.closest?.(EDITABLE_SELECTOR));
+  }
+
+  function getSimpcitySearchSelectionCandidate(selection, options = {}) {
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    const range = selection.getRangeAt?.(0);
+    if (!range) return null;
+    const active = options.activeElement ?? global.document?.activeElement;
+    if (
+      active &&
+      /^(?:INPUT|TEXTAREA)$/i.test(active.tagName || '') &&
+      active.selectionStart !== active.selectionEnd
+    ) {
+      return null;
+    }
+    if (isEditableSelectionNode(range.startContainer) || isEditableSelectionNode(range.endContainer)) {
+      return null;
+    }
+    const startElement = range.startContainer?.closest
+      ? range.startContainer
+      : range.startContainer?.parentElement;
+    const endElement = range.endContainer?.closest
+      ? range.endContainer
+      : range.endContainer?.parentElement;
+    if (
+      options.excludeRoot?.contains?.(range.startContainer) ||
+      options.excludeRoot?.contains?.(range.endContainer) ||
+      startElement?.closest?.('#mxga-userscript-root') ||
+      endElement?.closest?.('#mxga-userscript-root')
+    ) {
+      return null;
+    }
+    const query = normalizeSimpcitySearchQuery(selection.toString?.() || '');
+    if (!query) return null;
+    const rect = range.getBoundingClientRect?.();
+    if (!rect || (!rect.width && !rect.height)) return null;
+    return { query, rect };
   }
 
   const RESERVED_X_PATHS = new Set([
@@ -528,6 +589,7 @@
   }
 
   const core = {
+    buildSimpcitySearchUrl,
     claimRuntimeMount,
     compileBlockedKeywords,
     collectMutationScanItems,
@@ -540,6 +602,7 @@
     findBlockedKeyword,
     findBlockedKeywordInContent,
     getKeywordSelectionCandidate,
+    getSimpcitySearchSelectionCandidate,
     materializeFilterDocument,
     mergeFilterDocuments,
     normalizeFilterDocument,
@@ -547,6 +610,7 @@
     normalizeSettings,
     normalizeHandle,
     normalizeKeywords,
+    normalizeSimpcitySearchQuery,
     reconcileFilterDocument,
     STORAGE_KEYS,
     normalizeMxgaPosition,
@@ -1160,13 +1224,17 @@
         },
         onHide: hideHandle,
         onOpenUrl: (url) => openExternal(gm, url),
+        onSearchSimpcity: (query) => {
+          const url = buildSimpcitySearchUrl(query);
+          if (url) openExternal(gm, url);
+        },
         onRestore: (handle) => {
           void restoreHandle(handle);
         },
         onPositionChange: (position) => storage.set(STORAGE_KEYS.position, position),
       },
       storedPosition,
-      gm.info?.script?.version || '0.7.5',
+      gm.info?.script?.version || '0.7.6',
     );
     scanner = createScanner(state, ui);
     render();
@@ -1174,11 +1242,21 @@
 
     let selectionTimer = 0;
     function captureKeywordSelection() {
-      if (!state.settings.enabled) {
+      const blockCandidate = state.settings.enabled
+        ? getKeywordSelectionCandidate(global.getSelection())
+        : null;
+      const searchCandidate = getSimpcitySearchSelectionCandidate(global.getSelection(), {
+        excludeRoot: ui.host,
+      });
+      if (!blockCandidate && !searchCandidate) {
         ui.hideSelectionToolbar();
         return;
       }
-      ui.showSelectionToolbar(getKeywordSelectionCandidate(global.getSelection()));
+      ui.showSelectionToolbar({
+        keyword: blockCandidate?.keyword || '',
+        searchQuery: searchCandidate?.query || '',
+        rect: blockCandidate?.rect || searchCandidate?.rect,
+      });
     }
     function scheduleSelectionCapture(delay = 0) {
       global.clearTimeout(selectionTimer);

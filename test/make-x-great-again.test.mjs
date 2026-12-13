@@ -47,24 +47,34 @@ function sharedStorage() {
 
 class FakeElement {}
 
-async function openTab(gm, items = []) {
-  const tab = { events: {} };
+async function openTab(gm, items = [], extra = {}) {
+  const tab = { events: {}, toolbar: [] };
+  const host = extra.host || { id: 'mxga-userscript-root', contains: () => false };
   runInNewContext(mxgaSourceText, {
     ...core, GM: gm, crypto, URL, TextEncoder,
     Element: FakeElement, HTMLElement: FakeElement,
+    getSelection: extra.getSelection || (() => null),
     document: {
       documentElement: { hasAttribute: () => false, setAttribute() {} },
       addEventListener(name, callback) { tab.events[name] = callback; },
       querySelectorAll: () => items,
       visibilityState: 'visible',
+      activeElement: extra.activeElement || null,
     },
     MutationObserver: class { observe() {} },
-    addEventListener() {}, clearTimeout() {}, setTimeout() {},
+    addEventListener() {}, clearTimeout() {},
+    setTimeout(callback) { tab.scheduledSelection = callback; },
     setInterval(callback) { tab.tick = callback; },
     createMxgaVideoSource() {},
     createMxgaUi(_global, callbacks, position, version) {
       Object.assign(tab, { callbacks, position, version });
-      return { render(view) { tab.view = view; }, showUndo() {} };
+      return {
+        host,
+        render(view) { tab.view = view; },
+        showUndo() {},
+        showSelectionToolbar(candidate) { tab.toolbar.push(candidate); },
+        hideSelectionToolbar() { tab.toolbar.push(null); },
+      };
     },
   });
   await flush();
@@ -525,6 +535,174 @@ test('a text selection becomes a block candidate only inside one primary tweet b
   }), null);
 });
 
+test('SimpCity search query normalization and URL builder handle handles, CJK, symbols, and limits', () => {
+  assert.equal(core.normalizeSimpcitySearchQuery('  @Alice_123  '), 'Alice_123');
+  assert.equal(core.normalizeSimpcitySearchQuery('foo @bar'), 'foo @bar');
+  assert.equal(core.normalizeSimpcitySearchQuery('  Ｊane\n  Doe  '), 'Jane Doe');
+  assert.equal(core.normalizeSimpcitySearchQuery('   '), '');
+  assert.equal(core.normalizeSimpcitySearchQuery('a'.repeat(241)), '');
+  assert.equal(core.normalizeSimpcitySearchQuery('İ'.repeat(121)), '');
+
+  assert.equal(
+    core.buildSimpcitySearchUrl('  @Alice_123  '),
+    'https://simpcity.cr/search/search?keywords=Alice_123',
+  );
+  assert.equal(
+    core.buildSimpcitySearchUrl('Jane Doe & Co + #1 测试'),
+    'https://simpcity.cr/search/search?keywords=Jane+Doe+%26+Co+%2B+%231+%E6%B5%8B%E8%AF%95',
+  );
+  assert.equal(core.buildSimpcitySearchUrl('   '), null);
+  assert.equal(core.buildSimpcitySearchUrl('a'.repeat(241)), null);
+});
+
+test('SimpCity search selection candidate accepts readable page text and rejects editable or MXGA nodes', () => {
+  const rect = { left: 20, top: 60, right: 120, bottom: 80, width: 100, height: 20 };
+  const makeNode = ({ editable = false, closestSelector = null, mxgaRoot = false } = {}) => ({
+    parentElement: {
+      isContentEditable: editable,
+      closest: (selector) => {
+        if (selector === '#mxga-userscript-root' && mxgaRoot) return {};
+        if (closestSelector && selector.includes(closestSelector)) return {};
+        return null;
+      },
+    },
+  });
+  const plainStart = makeNode();
+  const plainEnd = makeNode();
+  const baseRange = {
+    startContainer: plainStart,
+    endContainer: plainEnd,
+    getBoundingClientRect: () => rect,
+  };
+  const selection = {
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => baseRange,
+    toString: () => '  @Creator_01 ',
+  };
+
+  assert.deepEqual(core.getSimpcitySearchSelectionCandidate(selection), {
+    query: 'Creator_01',
+    rect,
+  });
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate({ ...selection, isCollapsed: true }),
+    null,
+  );
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate({
+      ...selection,
+      getRangeAt: () => ({ ...baseRange, getBoundingClientRect: () => ({ width: 0, height: 0 }) }),
+    }),
+    null,
+  );
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate(selection, {
+      activeElement: { tagName: 'INPUT', selectionStart: 0, selectionEnd: 4 },
+    }),
+    null,
+  );
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate({
+      ...selection,
+      getRangeAt: () => ({ ...baseRange, startContainer: makeNode({ editable: true }) }),
+    }),
+    null,
+  );
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate({
+      ...selection,
+      getRangeAt: () => ({ ...baseRange, endContainer: makeNode({ closestSelector: 'textarea' }) }),
+    }),
+    null,
+  );
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate({
+      ...selection,
+      getRangeAt: () => ({ ...baseRange, startContainer: makeNode({ mxgaRoot: true }) }),
+    }),
+    null,
+  );
+  assert.equal(
+    core.getSimpcitySearchSelectionCandidate(selection, {
+      excludeRoot: { contains: (node) => node === plainStart },
+    }),
+    null,
+  );
+});
+
+test('selection toolbar offers SimpCity search in tweets, outside tweets, and when filtering is paused', async () => {
+  const { gm, store } = sharedStorage();
+  delete store[keys.filterSync];
+  const opened = [];
+  gm.openInTab = async (url, options) => {
+    opened.push({ url, options });
+  };
+
+  const rect = { left: 100, top: 80, right: 180, bottom: 100, width: 80, height: 20 };
+  const article = {
+    querySelectorAll: (selector) => (selector === '[data-testid="tweetText"]' ? [tweetText] : []),
+  };
+  const tweetText = {
+    closest: (selector) => (selector === 'article[data-testid="tweet"]' ? article : null),
+    contains: (node) => node === tweetStart || node === tweetEnd,
+  };
+  const tweetStart = { parentElement: { closest: (s) => (s === '[data-testid="tweetText"]' ? tweetText : null) } };
+  const tweetEnd = { parentElement: { closest: (s) => (s === '[data-testid="tweetText"]' ? tweetText : null) } };
+  const headerNode = { parentElement: { closest: () => null } };
+
+  let currentSelection = {
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => ({ startContainer: tweetStart, endContainer: tweetEnd, getBoundingClientRect: () => rect }),
+    toString: () => 'Selected Phrase',
+  };
+
+  const tab = await openTab(gm, [], { getSelection: () => currentSelection });
+  tab.callbacks.onSearchSimpcity('@Alice_123');
+  assert.deepEqual(opened, [
+    { url: 'https://simpcity.cr/search/search?keywords=Alice_123', options: false },
+  ]);
+
+  tab.events.mouseup({ composedPath: () => [] });
+  tab.scheduledSelection();
+  assert.deepEqual(structuredClone(tab.toolbar.at(-1)), {
+    keyword: 'Selected Phrase',
+    searchQuery: 'Selected Phrase',
+    rect,
+  });
+
+  currentSelection = {
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => ({ startContainer: headerNode, endContainer: headerNode, getBoundingClientRect: () => rect }),
+    toString: () => '@ProfileUser',
+  };
+  tab.events.mouseup({ composedPath: () => [] });
+  tab.scheduledSelection();
+  assert.deepEqual(structuredClone(tab.toolbar.at(-1)), {
+    keyword: '',
+    searchQuery: 'ProfileUser',
+    rect,
+  });
+
+  tab.callbacks.onEnabledChange(false);
+  await flush();
+  currentSelection = {
+    isCollapsed: false,
+    rangeCount: 1,
+    getRangeAt: () => ({ startContainer: tweetStart, endContainer: tweetEnd, getBoundingClientRect: () => rect }),
+    toString: () => 'Paused Filter',
+  };
+  tab.events.mouseup({ composedPath: () => [] });
+  tab.scheduledSelection();
+  assert.deepEqual(structuredClone(tab.toolbar.at(-1)), {
+    keyword: '',
+    searchQuery: 'Paused Filter',
+    rect,
+  });
+});
+
 
 test('mutation scan collection keeps only the affected account content roots', () => {
   const existingArticle = { id: 'existing-article' };
@@ -643,7 +821,7 @@ test('avatar blocking binds only to the avatar link for the current tweet author
 });
 
 test('metadata targets desktop Tampermonkey without public list permissions', () => {
-  assert.deepEqual(metadataValues('version'), ['0.7.5']);
+  assert.deepEqual(metadataValues('version'), ['0.7.6']);
   assert.deepEqual(metadataValues('inject-into'), []);
   assert.deepEqual(metadataValues('match'), ['https://x.com/*', 'https://twitter.com/*']);
   assert.deepEqual(metadataValues('connect'), [
@@ -694,12 +872,16 @@ test('published userscript exposes unified multi-device filter sync controls', (
   assert.match(scriptText, /scheduleFilterSync\(\)/);
 });
 
-test('published userscript offers an immediate block action for selected tweet text', () => {
+test('published userscript offers an immediate block action and SimpCity search for selected text', () => {
   assert.match(scriptText, /role="toolbar" aria-label="选中文本操作"/);
   assert.match(scriptText, /data-action="block-selection">屏蔽<\/button>/);
+  assert.match(scriptText, /data-action="search-simpcity">搜 SimpCity<\/button>/);
+  assert.match(scriptText, /https:\/\/simpcity\.cr\/search\/search/);
   assert.doesNotMatch(scriptText, />屏蔽所选文字<\/button>/);
   assert.match(scriptText, /callbacks\.onBlockKeyword\(keyword\)/);
+  assert.match(scriptText, /callbacks\.onSearchSimpcity\(query\)/);
   assert.match(scriptText, /getKeywordSelectionCandidate\(global\.getSelection\(\)\)/);
+  assert.match(scriptText, /getSimpcitySearchSelectionCandidate\(global\.getSelection\(\)/);
 });
 
 test('published userscript mounts a compact direct-block icon on tweet author avatars', () => {
